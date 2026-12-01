@@ -44,6 +44,7 @@ from ube.core.errors import (
     EngineError,
     InvalidSignalError,
 )
+from ube.core.execution_grid import build_execution_plan
 from ube.core.fx import (
     declared_fx_rates,
     resolve_fx_rate,
@@ -142,6 +143,55 @@ def events_after_cursor(
         ):
             kept.append(event)
     return kept
+
+
+def _translate_two_grid(
+    data: MarketData,
+    signals: Signals,
+    config: PaperConfig,
+    aux_data: Mapping[str, Any] | None,
+    execution_data: object,
+) -> tuple[MarketData, Signals, PaperConfig, Mapping[str, Any] | None]:
+    """Translate one two-grid paper slice onto its execution grid (§6.1, §9).
+
+    Paper trading reuses :func:`~ube.core.execution_grid.build_execution_plan` exactly as a
+    backtest does: the decisions stay on the signal bars (``data`` / ``signals``), while
+    fills and the whole risk path move to the finer ``execution_data`` bars. The translated
+    fine-grid bars/signals are then driven through the *unchanged* paper backends, so every
+    engine (vectorbt, backtrader, nautilus) fills and resolves exits on the fine grid with
+    no backend-specific two-grid code — the same single translation the backtest path uses.
+
+    The translated ``execution_timing``/``warmup_bars`` and the fine-projected ``aux_data``
+    are carried on the returned config/aux so the backend sees a self-consistent fine-grid
+    problem (``execution_data`` is what the driver actually ran on).
+    """
+    if config.is_portfolio:
+        raise ConfigError(
+            "execution_data is not supported on a portfolio paper session; run each "
+            "instrument as its own single-instrument two-grid session"
+        )
+    fine = (
+        execution_data
+        if isinstance(execution_data, MarketData)
+        else MarketData.standardize(execution_data)
+    )
+    plan = build_execution_plan(
+        data,
+        fine,
+        signals,
+        aux_data,
+        execution_timing=config.base.execution_timing,
+        warmup_bars=config.base.warmup_bars,
+        exits=config.base.risk.exit,
+    )
+    translated_base = dataclasses.replace(
+        config.base,
+        execution_timing=plan.execution_timing,
+        warmup_bars=plan.warmup_bars,
+    )
+    translated_config = dataclasses.replace(config, base=translated_base)
+    return plan.data, plan.signals, translated_config, plan.aux_data
+
 
 # Scale-relative tolerance for "the position is flat" (mirrors ``ube.core.ledger``'s
 # per-fill fold tolerance, which is relative for the same reason). Engine adapters can
@@ -690,6 +740,7 @@ def step(
     config: PaperConfig,
     aux_data: Mapping[str, Any] | None = None,
     start_from_ns: int | None = None,
+    execution_data: object | None = None,
 ) -> tuple[PaperState, list[LedgerEvent]]:
     """Process one slice of bars through the paper engine (§9.1 "I'll call you").
 
@@ -709,6 +760,11 @@ def step(
             exit configs reference. A precomputed array may be used for a full-window
             (non-window-replay) engine; window-replay engines re-align ``MarketData``
             values to their own sliced window by timestamp.
+        execution_data: Optional finer execution-grid bars (§6.1). When supplied, the
+            slice is translated onto that grid with the same kernel a backtest uses: the
+            decisions in ``signals`` stay on the ``data`` bars, while fills and every risk
+            exit are simulated bar-by-bar on ``execution_data``. Must share ``data``'s bar
+            boundaries and cover the same time span. Single-instrument only.
         start_from_ns: Optional int64-ns timestamp of the first *tradable* bar for a
             fresh session (the live anchor). The bars fetched before it are indicator
             warmup only — their entry signals are suppressed until the anchor, so a live
@@ -730,6 +786,11 @@ def step(
     if not isinstance(config, PaperConfig):
         raise ConfigError("step expects a PaperConfig for config")
     if config.is_portfolio or isinstance(state, PortfolioPaperState):
+        if execution_data is not None:
+            raise ConfigError(
+                "execution_data is not supported on a portfolio paper session; run each "
+                "instrument as its own single-instrument two-grid session"
+            )
         return step_portfolio(data, signals, state, config, aux_data, start_from_ns)
 
     if not isinstance(data, MarketData):
@@ -738,6 +799,15 @@ def step(
         raise ConfigError("step expects a Signals for signals")
     if not isinstance(state, PaperState):
         raise ConfigError("step expects a PaperState for state")
+
+    # Two-grid run (§6.1): translate the signal-grid slice onto its execution grid with the
+    # same kernel the backtest uses, then drive the unchanged backends on the fine grid.
+    # Everything below — the cursor, idempotency, aux, the ledger — therefore lives on the
+    # execution clock, exactly as if the caller had supplied the fine bars directly.
+    if execution_data is not None:
+        data, signals, config, aux_data = _translate_two_grid(
+            data, signals, config, aux_data, execution_data
+        )
 
     # Enforce the explicit-over-default position-change policy (§9.3/§4.7) before any
     # backend work. This is the single source of truth for ``on_opposite_signal`` (plan
@@ -1193,6 +1263,7 @@ def run(
     run_id: str | None = None,
     aux_data: Mapping[str, Any] | None = None,
     start_from_ns: int | None = None,
+    execution_data: object | None = None,
 ) -> tuple[PaperState, list[LedgerEvent]]:
     """One-call scheduled-run entry point (strategy_name → run_id → step → auto-save).
 
@@ -1288,6 +1359,11 @@ def run(
             raise
 
     if config.is_portfolio:
+        if execution_data is not None:
+            raise ConfigError(
+                "execution_data is not supported on a portfolio paper session; run each "
+                "instrument as its own single-instrument two-grid session"
+            )
         if not isinstance(state, PortfolioPaperState):
             raise ConfigError("portfolio paper run requires a PortfolioPaperState")
         return step_portfolio(
@@ -1304,7 +1380,15 @@ def run(
         raise ConfigError("paper run expects Signals")
 
     # delegate to step (which now auto-saves and persists trades/equity)
-    return step(data, signals, state, config, aux_data=aux_data, start_from_ns=start_from_ns)
+    return step(
+        data,
+        signals,
+        state,
+        config,
+        aux_data=aux_data,
+        start_from_ns=start_from_ns,
+        execution_data=execution_data,
+    )
 
 
 def _suffix_signals(full_targets: list[int], a: int) -> Signals:
@@ -1345,6 +1429,7 @@ def run_auto(
     state: PaperState | None = None,
     *,
     run_id: str = "default",
+    execution_data: object | None = None,
 ) -> list[LedgerEvent]:
     """Mode B (§9.1 "call me"): stream a signal callable over the bars (§9.2).
 
@@ -1365,11 +1450,21 @@ def run_auto(
         config: The paper-trading configuration.
         state: An existing session state, or ``None`` to create one (ephemeral unless
             ``config.state_path`` is set).
+        execution_data: Optional finer execution-grid bars (§6.1) for a two-grid session.
+            When supplied, the signal callable is evaluated on the coarse ``data`` and the
+            whole history is translated at once onto the fine grid, so a later coarse bar
+            can still fill the prior bar's ``next_open``/``next_close`` decision before the
+            per-engine slice is taken. Single-instrument only.
 
     Returns:
         The list of ledger events produced by this call (empty if no new bars).
     """
     if config.is_portfolio or isinstance(state, PortfolioPaperState):
+        if execution_data is not None:
+            raise ConfigError(
+                "execution_data is not supported on a portfolio paper session; run each "
+                "instrument as its own single-instrument two-grid session"
+            )
         return _run_auto_portfolio(data, signal_fn, config, state, run_id=run_id)
 
     if not isinstance(data, MarketData):
@@ -1379,12 +1474,22 @@ def run_auto(
     if state is None:
         state = init(config, run_id=run_id)
 
-    n = data.n_bars
-    if n == 0:
+    n_coarse = data.n_bars
+    if n_coarse == 0:
         return []
-    full_targets = [int(signal_fn(data.head(i + 1))) for i in range(n)]
+    full_targets = [int(signal_fn(data.head(i + 1))) for i in range(n_coarse)]
     state.signal_fn_state["targets"] = full_targets
+    full_signals = _suffix_signals(full_targets, 0)
 
+    # Two-grid run (§6.1): translate the *whole* supplied signal history once, so a coarse
+    # bar that fills the previous bar's next_open/next_close decision is present whenever it
+    # arrives. Every backend then runs on the fine grid exactly as in a single-grid session.
+    if execution_data is not None:
+        data, full_signals, config, _ = _translate_two_grid(
+            data, full_signals, config, None, execution_data
+        )
+
+    n = data.n_bars
     a = _cursor_offset(data, state.last_processed_ns)
     if a >= n:
         return []
@@ -1393,9 +1498,15 @@ def run_auto(
     # slice must keep the history before the cursor; the backend derives its own window
     # start from the state. Streaming engines only ever see the new bars.
     start = 0 if get_paper_engine(config.engine).WINDOW_REPLAY else a
+    sliced_signals = Signals(
+        long_entry=full_signals.long_entry[start:],
+        long_exit=full_signals.long_exit[start:],
+        short_entry=full_signals.short_entry[start:],
+        short_exit=full_signals.short_exit[start:],
+    )
     _, events = step(
         _suffix_market_data(data, start),
-        _suffix_signals(full_targets, start),
+        sliced_signals,
         state,
         config,
     )
@@ -1507,6 +1618,96 @@ def decide_action(
     if policy == "exit_only":
         return "close"
     return "hold"  # ignore
+
+
+def encode_policy_signals(
+    signals: Signals,
+    *,
+    allow_short: bool,
+    policy: str,
+    initial_side: int = 0,
+) -> Signals:
+    """Translate raw 4-column events into the stream the window-replay engines execute.
+
+    Shared by the vectorbt and backtrader paper backends (the nautilus actor applies
+    :func:`decide_action` per fill instead). It encodes the §9.3 ``on_opposite_signal``
+    policy — a bare *opposite* entry (e.g. ``short_entry`` while long, with no matching
+    ``long_exit``) becomes a reverse / exit-only / hold per ``policy`` — while passing
+    *same-direction* entries straight through.
+
+    Why same-direction entries are NOT collapsed onto a simulated position: these backends
+    hand the whole window to a single engine call, so a ``sim_side`` tally cannot see the
+    engine's *risk* exits (stop / take-profit / trailing / time). A stale tally would drop
+    every later re-entry as "already long" and collapse a condition-style signal into a
+    single trade, diverging from the backtest (which re-enters after each risk exit). By
+    emitting the entry event and letting the engine resolve it, the engine opens when flat
+    (including right after a risk exit) and ignores the redundant event while a position is
+    still open — exactly the backtest's behaviour. ``sim_side`` is therefore only consulted
+    to resolve an *opposite* bare signal into the configured policy action.
+
+    ``initial_side`` seeds the tally from a carried position (``0`` on a cold window) so a
+    resumed trade encodes its closes/flips against the side it actually holds. A bar whose
+    four raw columns are all ``False`` carries no action and is skipped.
+    """
+    n = signals.n_bars
+    long_entry = np.zeros(n, dtype=bool)
+    long_exit = np.zeros(n, dtype=bool)
+    short_entry = np.zeros(n, dtype=bool)
+    short_exit = np.zeros(n, dtype=bool)
+    sim_side = int(initial_side)
+    for i in range(n):
+        a_le = bool(signals.long_entry[i])
+        a_lx = bool(signals.long_exit[i])
+        a_se = bool(signals.short_entry[i]) and allow_short
+        a_sx = bool(signals.short_exit[i])
+        if not (a_le or a_lx or a_se or a_sx):
+            continue
+        if a_le:
+            if sim_side == -1:  # bare long entry while short -> opposite policy
+                if policy == "reverse":
+                    short_exit[i] = True
+                    long_entry[i] = True
+                    sim_side = 1
+                elif policy == "exit_only":
+                    short_exit[i] = True
+                    sim_side = 0
+                # ignore -> drop the entry, hold the short
+            else:
+                # Same-direction (or from flat): pass through. The engine opens if flat
+                # (including after a risk exit) and ignores it while already long.
+                long_entry[i] = True
+                sim_side = 1
+            continue
+        if a_se:  # (a_le is False here)
+            if sim_side == 1:  # bare short entry while long -> opposite policy
+                if policy == "reverse":
+                    long_exit[i] = True
+                    short_entry[i] = True
+                    sim_side = -1
+                elif policy == "exit_only":
+                    long_exit[i] = True
+                    sim_side = 0
+                # ignore -> drop the entry, hold the long
+            else:
+                short_entry[i] = True
+                sim_side = -1
+            continue
+        # Pure exit bar (no entry): any exit column closes the held side, matching
+        # ``decide_action`` (both ``long_exit`` and ``short_exit`` set the desired
+        # position flat). An exit while believed flat has nothing to close and is dropped.
+        if a_lx or a_sx:
+            if sim_side == 1:
+                long_exit[i] = True
+                sim_side = 0
+            elif sim_side == -1:
+                short_exit[i] = True
+                sim_side = 0
+    return Signals(
+        long_entry=long_entry,
+        long_exit=long_exit,
+        short_entry=short_entry,
+        short_exit=short_exit,
+    )
 
 
 class RecordingBackend(PaperEngine):

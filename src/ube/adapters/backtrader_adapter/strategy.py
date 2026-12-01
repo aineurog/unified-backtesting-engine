@@ -206,18 +206,21 @@ class BacktraderStrategy(BtStrategyBase):  # type: ignore[misc]  # untyped backt
     # Sizing
     # ------------------------------------------------------------------
 
-    def _venue_price(self, side: int) -> float:
-        """The price the broker will actually execute a market order at.
+    def _capacity_price(self) -> float:
+        """The price a market order's cash must cover, for the sizing cap.
 
-        backtrader's broker fills a market order at the *next* bar's open (the ``+1``
-        line index, already loaded within the feed), not at the recorded close — so
-        capacity and affordability checks must be priced at that open. On the final bar
-        there is no next open inside this run (a same-bar entry is realized by
-        ``stop()`` at the recorded close), so the recorded close is used instead.
+        backtrader pre-checks a submitted market order by pseudo-executing it at
+        ``order.created.price`` — the *submit bar's close* — via ``check_submitted``,
+        while the broker then fills it at the *next bar's open*. Cash has to cover the
+        pricier of the two, so the capacity cap is priced at their maximum. Sizing to the
+        next open alone over-sizes on a down-gap bar (next open < close): the fill itself
+        is affordable but the venue's close-priced pre-check rejects the whole order, which
+        a re-entry hits whenever a position is opened back-to-back with the prior exit.
         """
-        if len(self.data) - 1 + 1 < self._ctx.data.n_bars:
-            return float(self.data.open[1])
-        return self._fill_price(side)
+        close0 = float(self.data.close[0])
+        if len(self.data) < self._ctx.data.n_bars:
+            return max(close0, float(self.data.open[1]))
+        return close0
 
     def _snap_price(self, price: float) -> float:
         """Snap a float price to the instrument's price grid (§4.5 / nautilus parity).
@@ -282,7 +285,7 @@ class BacktraderStrategy(BtStrategyBase):  # type: ignore[misc]  # untyped backt
         fee_rate = (
             _entry_fee_rate(ctx.cost_model) if ctx.cost_model is not None else 0.0
         )
-        unit_cost = self._venue_price(side) * (1.0 + fee_rate)
+        unit_cost = self._capacity_price() * (1.0 + fee_rate)
         if ctx.margin_account is not None:
             lev = max(ctx.margin_account, 1.0)
             max_qty = cash * lev / (unit_cost * ctx.margin_account)

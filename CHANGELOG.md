@@ -5,6 +5,60 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-01
+
+### Added
+
+- `ube.run(..., execution_data=...)`: optional two-timeframe execution. When finer
+  execution bars are supplied, signals and indicators stay on the signal-grid `data`,
+  while fills and the entire risk path (TP / SL / ATR / trailing / chandelier / time)
+  are simulated bar by bar on the finer grid, so stops can resolve intrabar at prices
+  the signal bars cannot express. The execution bars must share the signal bar
+  boundaries. `execution_timing` stays measured on the signal timeframe; `warmup_bars`
+  is translated to the equivalent execution-bar count; a named `aux_data` series is
+  projected causally onto the execution grid. `execution_data=None` (the default) keeps
+  the single-grid behaviour byte-for-byte.
+  - `TimeExit(duration=...)` works unchanged on two grids. `TimeExit(bars=N)` counts
+    signal-grid (strategy-clock) bars and is rejected with a `ConfigError` on a
+    two-grid run; use the wall-clock duration form.
+- Portfolio (mapping) backtests accept `execution_data` as a
+  `{instrument_id: MarketData}` mapping aligned to the portfolio's signal grids. Each
+  leg resolves its fills and risk path on its own fine grid; the portfolio ledger,
+  equity curve, and `DataReference` are built on the union execution grid. The mapping
+  must carry exactly the portfolio's instruments and every grid must be aligned.
+- Paper trading accepts `execution_data` on `ube.paper.step`, `run`, and `run_auto`,
+  for all three backends (vectorbt, backtrader, nautilus). The two-grid translation
+  happens once at the paper front-end — the signal-grid slice is re-based onto its
+  execution grid with the same kernel the backtest uses — so each backend drives the
+  fine grid unchanged and paper reproduces the backtest two-grid trade exactly on the
+  window-replay engines. Portfolio paper (`init_portfolio` / `step_portfolio`) still
+  rejects `execution_data`; run each instrument as its own single-instrument session.
+
+### Fixed
+
+- Paper trading (vectorbt and backtrader backends): an entry that stays true across a
+  **risk** exit re-arms, matching the backtest. A condition-style signal (an entry pulse on
+  every bar the strategy wants to be long) used to collapse to a single trade in paper: the
+  §9.3 policy encoder kept a static `sim_side` tally that never saw the engine's stop /
+  take-profit / trailing / time exits, so every later pulse read as "already long" and was
+  dropped. The encoder now passes same-direction entries through and lets the engine open
+  when flat (including right after a risk exit) and ignore the redundant event while a
+  position is still open — the same behaviour the event-driven nautilus paper actor already
+  had. Opposite bare signals still resolve through `on_opposite_signal`, so `reverse` /
+  `exit_only` / `ignore` are unchanged. The policy encoder is now one shared function
+  (`encode_policy_signals`) instead of two copies.
+- backtrader adapter: a back-to-back re-entry (open a new position on the bar after a
+  close) no longer trips the broker's `Order.Margin`. backtrader pre-checks a submitted
+  market order by pseudo-executing it at the *submit bar's close* while it fills at the
+  *next bar's open*; the capacity cap priced only the next open, so on a down-gap bar
+  (next open below the close) it sized past the close-priced pre-check and the whole order
+  was rejected. The cap is now priced at the higher of the two.
+- vectorbt adapter: the bar-frequency helper is pandas 3 clean. `pd.infer_freq` in
+  pandas ≥3 emits a `Pandas4Warning` and will return a `BaseOffset` rather than a
+  string in a future release; the helper now normalizes either return shape and
+  suppresses the deprecation locally, so an engine run on pandas ≥3 no longer leaks the
+  warning into callers that treat warnings as errors.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added

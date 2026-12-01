@@ -7,13 +7,28 @@ source. Import from the top-level `ube` package unless noted otherwise.
 
 ## Top-Level Functions
 
-### `ube.run(data, signals, config, *, aux_data=None, log_path=None) -> BacktestResult`
+### `ube.run(data, signals, config, *, aux_data=None, execution_data=None, log_path=None) -> BacktestResult`
 
 Run a backtest. `data` is a `MarketData`, DataFrame, or dict (auto-standardized).
 `signals` is a `Signals` or target array. `config` is a `BacktestConfig`.
 
+Pass optional finer `execution_data` (any standardizable bars sharing the signal
+bar boundaries) to keep decisions and indicators on `data` while simulating
+fills and the risk path bar by bar on the finer grid — see
+[Two-timeframe execution](data-and-signals.md#two-timeframe-execution). For a
+portfolio (mapping) run, `execution_data` is a `{instrument_id: MarketData}`
+mapping carrying one fine grid per leg. The default `None` keeps the single-grid
+behaviour exactly.
+
 ```python
 result = ube.run(bars_df, ube.from_target(target), config)
+result = ube.run(coarse_bars, signals, config, execution_data=fine_bars)
+result = ube.run(
+    {btc: btc_4h, eth: eth_4h},
+    {btc: btc_sig, eth: eth_sig},
+    portfolio_config,
+    execution_data={btc: btc_1m, eth: eth_1m},
+)
 ```
 
 ### `ube.from_target(target) -> Signals`
@@ -395,19 +410,25 @@ This is separate from diagnostic logging (`logging.getLogger("ube")`).
 Initialize paper state. `config` is a `PaperConfig`. `db_path` enables SQLite
 persistence.
 
-### `ube.paper.step(data, signals, state, config, aux_data=None) -> tuple[PaperState, list[LedgerEvent]]`
+### `ube.paper.step(data, signals, state, config, aux_data=None, execution_data=None) -> tuple[PaperState, list[LedgerEvent]]`
 
-Process a window of bars. Returns updated state and new events.
+Process a window of bars. Returns updated state and new events. Pass optional
+finer `execution_data` to run the window two-timeframe (all backends): decisions
+stay on `data`, fills and the risk path resolve on the finer grid. The
+signal-grid slice is translated onto its execution grid once at the front-end
+and the backend drives the fine grid unchanged — see
+[Two-timeframe execution](data-and-signals.md#two-timeframe-execution).
 
-### `ube.paper.run(strategy_name, data, signals, config, *, db_path=None, run_id=None, aux_data=None) -> tuple[PaperState, list[LedgerEvent]]`
+### `ube.paper.run(strategy_name, data, signals, config, *, db_path=None, run_id=None, aux_data=None, execution_data=None) -> tuple[PaperState, list[LedgerEvent]]`
 
 Load-or-initialize wrapper around `step()`. Requires `db_path` or
 `config.state_path`.
 
-### `ube.paper.run_auto(data, signal_fn, config, state=None, *, run_id='default') -> list[LedgerEvent]`
+### `ube.paper.run_auto(data, signal_fn, config, state=None, *, run_id='default', execution_data=None) -> list[LedgerEvent]`
 
 Evaluate `signal_fn` over growing prefixes and process only the suffix after
-the cursor.
+the cursor. `execution_data` is the fine grid aligned to `data` for two-timeframe
+streaming.
 
 ### `PaperConfig(base, state_path=None, starting_balance=None, engine='nautilus', calendar_validate=True, calendar_strict=False)`
 

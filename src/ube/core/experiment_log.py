@@ -346,6 +346,76 @@ class PortfolioDataReference:
             content_hash=digest.hexdigest(),
         )
 
+    @classmethod
+    def from_two_grid_mapping(
+        cls,
+        coarse_map: Mapping[str, MarketData],
+        fine_map: Mapping[str, MarketData],
+        instruments_map: Mapping[str, Instrument] | None = None,
+    ) -> PortfolioDataReference:
+        """Fingerprint a two-grid portfolio by folding each leg's signal + execution hashes.
+
+        The multi-instrument analogue of :func:`_two_grid_reference`: every leg is made of
+        its signal bars (decisions/indicators) *and* its execution bars (fills/risk path),
+        so the per-symbol digest folds both content hashes. The recorded ``date_range`` and
+        ``row_count`` describe the execution grids — the bars the engine actually ran on.
+
+        Args:
+            coarse_map: The signal-grid bars keyed by symbol.
+            fine_map: The execution-grid bars keyed by the same symbols.
+            instruments_map: Optional ``{symbol: Instrument}`` metadata.
+
+        Raises:
+            DataShapeError: The two maps do not cover the same symbols, or an entry is not
+                a non-empty :class:`MarketData`.
+        """
+        if set(coarse_map) != set(fine_map):
+            raise DataShapeError(
+                "two-grid portfolio needs the same symbols in both grids; "
+                f"signal={sorted(coarse_map)} execution={sorted(fine_map)}"
+            )
+        if not fine_map:
+            raise DataShapeError(
+                "from_two_grid_mapping expects a non-empty mapping of MarketData"
+            )
+        starts: list[str] = []
+        ends: list[str] = []
+        total_bars = 0
+        digest = hashlib.sha256()
+        symbols = sorted(fine_map)
+        for symbol in symbols:
+            coarse = coarse_map[symbol]
+            fine = fine_map[symbol]
+            for label, md in (("signal", coarse), ("execution", fine)):
+                if not isinstance(md, MarketData):
+                    raise DataShapeError(
+                        f"{label} input for {symbol!r} is not a MarketData"
+                    )
+                if md.n_bars == 0:
+                    raise DataShapeError(f"{label} grid for {symbol!r} has zero bars")
+            starts.append(_index_repr(fine.index[0]))
+            ends.append(_index_repr(fine.index[fine.n_bars - 1]))
+            total_bars += fine.n_bars
+            folded = hashlib.sha256(
+                (_compute_content_hash(coarse) + _compute_content_hash(fine)).encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+            digest.update(symbol.encode("utf-8"))
+            digest.update(folded.encode("utf-8"))
+        instruments = (
+            tuple(instruments_map[s] for s in symbols if s in instruments_map)
+            if instruments_map is not None
+            else ()
+        )
+        return cls(
+            symbols=tuple(symbols),
+            instruments=instruments,
+            date_range=(min(starts), max(ends)),
+            row_count=total_bars,
+            content_hash=digest.hexdigest(),
+        )
+
 
 @dataclass(frozen=True)
 class ExperimentRecord:

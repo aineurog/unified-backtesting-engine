@@ -51,7 +51,7 @@ from ube.core.signals import Signals
 from ube.papertrading.core import (
     PaperEngine,
     apply_calendar_policy,
-    decide_action,
+    encode_policy_signals,
     events_after_cursor,
     register_paper_engine,
     register_state_class,
@@ -141,63 +141,12 @@ def _zero_entries_at_or_before(
 def _apply_policy(
     signals: Signals, *, allow_short: bool, policy: str, initial_side: int = 0
 ) -> Signals:
-    """Encode the §9.3 position-change policy into fresh signal arrays.
-
-    ``sim_side`` is seeded from the carried position's side (``0`` on a cold window) — a
-    window that resumes a persisted trade must keep encoding that side's *closes* and
-    flips exactly as the reference backend does (:func:`decide_action` on the carried
-    side). A bar whose four raw columns are all ``False`` is skipped (raw ``False`` means
-    "no action", never "close").
-    """
-    n = signals.n_bars
-    long_entry = np.zeros(n, dtype=bool)
-    long_exit = np.zeros(n, dtype=bool)
-    short_entry = np.zeros(n, dtype=bool)
-    short_exit = np.zeros(n, dtype=bool)
-    sim_side = int(initial_side)
-    for i in range(n):
-        a_le = bool(signals.long_entry[i])
-        a_lx = bool(signals.long_exit[i])
-        a_se = bool(signals.short_entry[i])
-        a_sx = bool(signals.short_exit[i])
-        if not (a_le or a_lx or a_se or a_sx):
-            continue
-        action = decide_action(
-            sim_side,
-            long_entry=a_le,
-            long_exit=a_lx,
-            short_entry=a_se,
-            short_exit=a_sx,
-            allow_short=allow_short,
-            policy=policy,
-        )
-        if action == "hold":
-            continue
-        if action == "open_long":
-            long_entry[i] = True
-            sim_side = 1
-        elif action == "open_short":
-            short_entry[i] = True
-            sim_side = -1
-        elif action == "close":
-            if sim_side == 1:
-                long_exit[i] = True
-            else:
-                short_exit[i] = True
-            sim_side = 0
-        elif action == "reverse":
-            if sim_side == 1:
-                long_exit[i] = True
-                short_entry[i] = True
-            else:
-                short_exit[i] = True
-                long_entry[i] = True
-            sim_side = -sim_side
-    return Signals(
-        long_entry=long_entry,
-        long_exit=long_exit,
-        short_entry=short_entry,
-        short_exit=short_exit,
+    """Encode the §9.3 position-change policy (see :func:`encode_policy_signals`)."""
+    return encode_policy_signals(
+        signals,
+        allow_short=allow_short,
+        policy=policy,
+        initial_side=initial_side,
     )
 
 

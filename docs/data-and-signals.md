@@ -69,3 +69,99 @@ timestamp alignment from a separate signal DataFrame: align rows to bars before
 constructing `Signals`. For derived data, use the named `aux_data` mapping
 accepted by `ube.run()`; adapter-specific requirements are described on the
 [engine pages](engines/overview.md).
+
+## Execution timing
+
+A signal flag on bar `t` is a **decision made at the close of bar `t`** (bar
+timestamps are the left edge, so the bar closes at `C[t+1]`). `BacktestConfig.execution_timing`
+controls where that decision fills:
+
+| `execution_timing` | Fill |
+|---|---|
+| `"next_open"` (default) | Open of bar `t + 1` |
+| `"next_close"` | Close of bar `t + 1` |
+| `"same_close"` | Close of bar `t` |
+
+The timing is always measured on the **signal timeframe**. A decision on the
+final bar under `next_open`/`next_close` never fills — there is no following bar.
+
+## Two-timeframe execution
+
+By default everything — signals, indicators, fills, and every risk exit
+(take-profit, stop, ATR, trailing, chandelier, time) — is evaluated on the same
+bars. Pass optional finer `execution_data=` to `ube.run()` to split the two
+roles:
+
+```python
+result = ube.run(
+    four_hour_bars,      # signal grid: decisions + indicators
+    signals,
+    config,
+    execution_data=minute_bars,   # execution grid: fills + risk path
+)
+```
+
+The signal grid keeps decisions and indicators; the execution grid is where
+fills happen and where the risk path is simulated bar by bar. This lets a stop
+or trailing exit resolve *intrabar* at a price the coarse signal bars cannot
+represent. `execution_data=None` (the default) keeps the single-grid behaviour
+exactly.
+
+Requirements and rules:
+
+- The execution bars must share the signal bar boundaries: each signal bar's
+  formation timestamp must be an execution bar's timestamp, and every signal
+  bar must contain at least one execution bar. `DataShapeError` otherwise.
+- `execution_timing` stays measured on the signal timeframe; the fill lands on
+  the correct execution bar internally.
+- `warmup_bars` is counted in signal bars and translated to the equivalent
+  execution-bar count, so the same wall-clock start is excluded from the equity
+  curve and benchmark.
+- A named `aux_data` series (e.g. an ATR `MarketData`) is projected **causally**
+  onto the execution grid: a coarse signal-length array is shifted one signal
+  bar and forward-filled, so no execution bar sees an unfinished aux bar.
+- `TimeExit(duration=...)` is wall-clock and works unchanged. `TimeExit(bars=N)`
+  counts bars of the *strategy clock* (the signal grid) and cannot be mapped
+  onto execution bars once fills land inside a signal bar, so a two-grid run
+  rejects it with a `ConfigError`; use the duration form.
+- `crypto_spot` and other long-only rules, sizing, costs, and funding apply on
+  the execution grid exactly as on a single grid.
+
+### Portfolio runs
+
+A portfolio backtest accepts `execution_data` as a `{instrument_id: MarketData}`
+mapping, one fine grid per leg:
+
+```python
+result = ube.run(
+    {btc: btc_4h, eth: eth_4h},
+    {btc: btc_sig, eth: eth_sig},
+    portfolio_config,
+    execution_data={btc: btc_1m, eth: eth_1m},
+)
+```
+
+Each leg resolves its fills and risk path on its own finer grid; the portfolio
+ledger, merged equity curve, and experiment-log `DataReference` are built on the
+union execution grid. The mapping must carry exactly the portfolio's instruments,
+every grid must be aligned to its signal grid, and the usual two-grid rules above
+apply per leg.
+
+### Paper trading
+
+Paper trading supports two grids for all three backends (vectorbt, backtrader,
+nautilus) via the same `execution_data` kwarg on `ube.paper.step`,
+`ube.paper.run`, and `ube.paper.run_auto`:
+
+```python
+state, _ = ube.paper.step(
+    four_hour_bars, signals, state, paper_config, execution_data=minute_bars
+)
+```
+
+The signal-grid slice is translated onto its execution grid once at the paper
+front-end (the same kernel the backtest uses), and the unchanged backend drives
+the fine grid — so the window-replay engines (vectorbt, backtrader) reproduce the
+backtest two-grid trade exactly. Portfolio paper (`init_portfolio` /
+`step_portfolio`) does not support `execution_data`; run each instrument as its
+own single-instrument session.

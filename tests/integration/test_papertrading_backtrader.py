@@ -342,7 +342,10 @@ def test_apply_policy_opens_and_holds_long() -> None:
         short_exit=np.zeros(4, dtype=bool),
     )
     out = _apply_policy(sig, allow_short=True, policy="reverse")
-    assert list(out.long_entry) == [True, False, False, False]
+    # Same-direction entries pass through: the engine opens on the first and ignores the
+    # redundant one while long, but emitting it lets a later entry re-arm after a *risk*
+    # exit (the encoder cannot see the engine's stop/time exits).
+    assert list(out.long_entry) == [True, True, False, False]
     assert not out.long_exit.any()
 
 

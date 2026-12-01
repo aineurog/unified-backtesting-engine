@@ -261,7 +261,12 @@ def test_paper_24_7_trades_through_weekend(engine: str) -> None:
     cfg = _paper_config(engine, PRESETS["crypto_perp"].instrument)
 
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # any calendar warning would fail the test
+        # Fail on our own (calendar-gate) warnings — the calendar path warns with the
+        # default ``UserWarning`` category. Third-party deprecation warnings raised inside
+        # an engine (e.g. pandas >=3 / vectorbt internals) are a different category and
+        # must not trip this assertion; ``UserWarning`` is the established scoping for
+        # "our warnings only" (see test_papertrading_nautilus.py).
+        warnings.simplefilter("error", UserWarning)
         state = init(cfg)
         _, events = step(data, signals, state, cfg)
 

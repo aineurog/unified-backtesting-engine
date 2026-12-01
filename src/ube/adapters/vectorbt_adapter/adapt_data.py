@@ -8,6 +8,7 @@ exposes the bar-grid arithmetic used by the ledger fold and the carry step (§24
 
 from __future__ import annotations
 
+import warnings
 from typing import cast
 
 import numpy as np
@@ -110,9 +111,17 @@ def _infer_freq(idx: pd.DatetimeIndex) -> str | None:
     bookkeeping, never for bar arithmetic).
     """
     try:
-        freq = pd.infer_freq(idx)
+        with warnings.catch_warnings():
+            # pandas >=3 emits a ``Pandas4Warning`` here announcing that ``infer_freq``
+            # will return a BaseOffset instead of a string. We normalize either shape
+            # below, so silence it locally rather than leak it into callers that treat
+            # warnings as errors (e.g. the calendar tests) or mutate the global option.
+            warnings.simplefilter("ignore")
+            freq = pd.infer_freq(idx)
         if freq:
-            return str(freq)
+            # pandas 2.x returns a string; the pandas >=3 future default returns an
+            # offset whose ``freqstr`` is the equivalent string label.
+            return freq if isinstance(freq, str) else str(freq.freqstr)
     except (ValueError, TypeError):
         pass
     try:

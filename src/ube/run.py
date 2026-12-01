@@ -34,6 +34,7 @@ Engines are registered lazily (:func:`ensure_builtin_engines_registered`) so tha
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 from collections.abc import Mapping
 from dataclasses import replace
@@ -49,6 +50,7 @@ from ube.core.calendar import resolve_calendar, validate_in_session, validate_ti
 from ube.core.config import BacktestConfig
 from ube.core.data import MarketData
 from ube.core.errors import ConfigError, DataShapeError, InvalidInstrumentError, InvalidSignalError
+from ube.core.execution_grid import build_execution_plan
 from ube.core.experiment_log import DataReference, ExperimentLog, PortfolioDataReference
 from ube.core.fx import (
     declared_fx_rates,
@@ -161,6 +163,63 @@ def _warmup_slice_market_data(md: MarketData, n: int) -> MarketData:
         volume=md.volume[n:],
         index=md.index[n:],
     )
+
+
+def _two_grid_reference(
+    coarse: MarketData, fine: MarketData, instrument: Any
+) -> DataReference:
+    """Fingerprint a two-grid run by folding the signal- and execution-grid hashes (§4.8).
+
+    The execution log records one ``content_hash`` per run; a two-grid run is made of both
+    the signal bars (decisions, indicators) and the execution bars (fills, risk path), and
+    two runs that share one grid but differ in the other produce different results. Folding
+    both content hashes — and reporting the execution grid's date range and bar count, the
+    bars the engine actually ran on — keeps a change in either grid detectable.
+    """
+    coarse_ref = DataReference.from_market_data(coarse, instrument)
+    fine_ref = DataReference.from_market_data(fine, instrument)
+    digest = hashlib.sha256(
+        (coarse_ref.content_hash + fine_ref.content_hash).encode("utf-8")
+    ).hexdigest()
+    return DataReference(
+        instrument=instrument,
+        date_range=fine_ref.date_range,
+        row_count=fine_ref.row_count,
+        content_hash=digest,
+    )
+
+
+def _union_warmup_bars(
+    coarse_map: Mapping[str, MarketData],
+    fine_map: Mapping[str, MarketData],
+    warmup_bars: int,
+) -> int:
+    """Translate a portfolio ``warmup_bars`` to points of the union execution grid.
+
+    Single-grid portfolio warm-up drops the first ``warmup_bars`` points of the combined
+    union grid. On a two-grid run that union is the union of the execution grids, so the
+    same wall-clock start is kept by locating the ``warmup_bars``-th union signal timestamp
+    and counting execution-union points before it.
+    """
+    if warmup_bars <= 0:
+        return 0
+    coarse = np.unique(
+        np.concatenate(
+            [
+                md.timestamps.as_unit("ns").asi8
+                for md in coarse_map.values()
+                if md.n_bars > 0
+            ]
+        )
+    )
+    fine = np.unique(
+        np.concatenate(
+            [md.timestamps.as_unit("ns").asi8 for md in fine_map.values() if md.n_bars > 0]
+        )
+    )
+    if warmup_bars >= coarse.shape[0]:
+        return int(fine.shape[0])
+    return int(np.searchsorted(fine, int(coarse[warmup_bars]), side="left"))
 
 
 __all__ = ["run", "ensure_builtin_engines_registered"]
@@ -404,8 +463,9 @@ def _run_portfolio_backtest(
     config: BacktestConfig,
     *,
     aux_data: Mapping[str, Any] | None,
+    execution_data: Mapping[object, Any] | None = None,
     adapter_cls: type[Any],
-) -> tuple[BacktestResult, dict[str, MarketData]]:
+) -> tuple[BacktestResult, dict[str, MarketData], dict[str, MarketData] | None]:
     """Run one shared-capital portfolio backtest across every configured instrument.
 
     Each leg is delegated to the engine adapter exactly as a single-instrument run, but
@@ -418,8 +478,15 @@ def _run_portfolio_backtest(
     the combined equity starts at the full shared balance rather than only the invested
     part.
 
-    Returns the result and the standardized, ``date_range``-sliced market data used, so
-    the caller records the same bars the legs actually ran on.
+    When ``execution_data`` is supplied, each leg is translated to its execution grid with
+    :func:`~ube.core.execution_grid.build_execution_plan` before the adapter runs, exactly
+    like a single-instrument two-grid run; the combined equity/benchmark are then built on
+    the execution grids and the caller's ``warmup_bars`` is translated to the union
+    execution grid.
+
+    Returns the result, the standardized ``date_range``-sliced **signal** bars used, and
+    (for a two-grid run) the **execution** bars the legs actually ran on; ``None`` for the
+    execution mapping on a single-grid run. The caller records provenance from both.
     """
     portfolio = config.portfolio
     if portfolio is None:  # pragma: no cover — caller guarantees this
@@ -432,6 +499,19 @@ def _run_portfolio_backtest(
     }
     signal_map = _standardize_portfolio_signals(signals, portfolio)
     instruments = portfolio.instrument_map
+
+    fine_map: dict[str, MarketData] | None = None
+    if execution_data is not None:
+        fine_keyed = _normalize_portfolio_mapping(execution_data)
+        if set(fine_keyed) != set(keyed_data):
+            raise ConfigError(
+                "execution_data must cover exactly the same instruments as data: "
+                f"data={sorted(keyed_data)} execution_data={sorted(fine_keyed)}"
+            )
+        fine_map = {symbol: _standardize_data(v) for symbol, v in fine_keyed.items()}
+    # The un-sliced signal index per leg, so a two-grid date_range run can bound the final
+    # included signal bar's execution span (same rule as the single-instrument path).
+    coarse_full: dict[str, pd.DatetimeIndex | None] = {}
 
     # §7.2: restrict every leg to the date_range window before the adapter sees it, and
     # slice its signals/aux by the same bar mask — slicing only the data silently
@@ -446,6 +526,11 @@ def _run_portfolio_backtest(
         md = market_data[symbol]
         sig = signal_map[symbol]
         aux = _portfolio_aux_for(aux_data, symbol)
+        coarse_full[symbol] = (
+            md.timestamps
+            if (fine_map is not None and config.date_range is not None)
+            else None
+        )
         if config.date_range is not None:
             md, mask = _slice_market_data(md, start, end)
             sig = _slice_signals(sig, mask)
@@ -476,6 +561,7 @@ def _run_portfolio_backtest(
     base_currency = str(config.base_currency or portfolio.base_currency)
     rates = _portfolio_rates(portfolio, base_currency, declared_fx_rates(overrides))
     legs: list[tuple[str, EventLedger]] = []
+    exec_used: dict[str, MarketData] | None = {} if fine_map is not None else None
     for symbol in portfolio.instrument_ids:
         weight = float(weights[symbol])
         if weight <= 0.0:
@@ -491,12 +577,37 @@ def _run_portfolio_backtest(
             engine_overrides=leg_overrides,
             portfolio=None,
         )
-        result = adapter_cls().run(
-            sliced_data[symbol],
-            sliced_signals[symbol],
-            leg_config,
-            aux_data=sliced_aux[symbol],
-        )
+        if fine_map is None:
+            result = adapter_cls().run(
+                sliced_data[symbol],
+                sliced_signals[symbol],
+                leg_config,
+                aux_data=sliced_aux[symbol],
+            )
+        else:
+            # Same translation as a single-instrument two-grid run: this leg's decisions
+            # stay on its signal bars; fills and the risk path move to its execution bars.
+            plan = build_execution_plan(
+                sliced_data[symbol],
+                fine_map[symbol],
+                sliced_signals[symbol],
+                sliced_aux[symbol],
+                execution_timing=config.execution_timing,
+                warmup_bars=config.warmup_bars,
+                exits=config.risk.exit,
+                coarse_full_index=coarse_full.get(symbol),
+            )
+            validate_in_session(plan.data, resolve_calendar(instruments[symbol]))
+            leg_config = replace(
+                leg_config,
+                execution_timing=plan.execution_timing,
+                warmup_bars=plan.warmup_bars,
+            )
+            result = adapter_cls().run(
+                plan.data, plan.signals, leg_config, aux_data=plan.aux_data
+            )
+            assert exec_used is not None
+            exec_used[symbol] = plan.data
         legs.append((symbol, result.ledger))
 
     if not legs:
@@ -505,13 +616,30 @@ def _run_portfolio_backtest(
         )
 
     merged = _merge_portfolio_ledgers(legs)
+
+    # The combined equity/benchmark must live on the grid the fills live on. For a
+    # two-grid run that is the execution grid; warm-up is translated from signal-bar
+    # counts to union execution-grid points so the same wall-clock start is excluded.
+    if exec_used is None:
+        curve_data = sliced_data
+        curve_config = config
+    else:
+        curve_data = exec_used
+        run_coarse = {s: sliced_data[s] for s in exec_used}
+        curve_config = replace(
+            config,
+            warmup_bars=_union_warmup_bars(
+                run_coarse, exec_used, config.warmup_bars
+            ),
+        )
+
     unallocated = shared_balance * max(0.0, 1.0 - float(sum(weights.values())))
     if unallocated > 0.0:
         # A FixedWeight split need not allocate the whole pool; the remainder is held as
         # base-currency cash so the combined equity starts at the full shared balance.
         first_timestamps = [
             int(md.timestamps.as_unit("ns").to_numpy(dtype=np.int64)[0])
-            for md in sliced_data.values()
+            for md in curve_data.values()
             if md.n_bars > 0
         ]
         if first_timestamps:
@@ -525,16 +653,20 @@ def _run_portfolio_backtest(
                 )
             )
 
-    benchmark = _portfolio_benchmark(config, portfolio, sliced_data)
+    benchmark = _portfolio_benchmark(curve_config, portfolio, curve_data)
     result = BacktestResult.from_ledger(
         merged,
-        config,
-        market_data=sliced_data,
+        curve_config,
+        market_data=curve_data,
         instruments=instruments,
-        fx_rates=_portfolio_fx_rates(config, sliced_data, instruments),
+        fx_rates=_portfolio_fx_rates(config, curve_data, instruments),
         benchmark=benchmark,
     )
-    return result, sliced_data
+    if exec_used is not None:
+        # The legs ran with the translated timing/warm-up for the adapter; the result must
+        # report the caller's config, not those internal translations.
+        result = replace(result, config=config)
+    return result, sliced_data, exec_used
 
 
 def _optional_dependency_installed(module: str) -> bool:
@@ -635,6 +767,7 @@ def run(
     config: BacktestConfig,
     *,
     aux_data: Mapping[str, Any] | None = None,
+    execution_data: object | None = None,
     log_path: str | Path | None = None,
 ) -> BacktestResult:
     """Run one backtest end-to-end and return the canonical result (§4.8, §7.1).
@@ -670,6 +803,12 @@ def run(
         aux_data: Named derived series (§5.2) passed to the engine adapter; a value may
             be a precomputed array or a signal-timeframe :class:`MarketData` the adapter
             turns into ATR internally.
+        execution_data: Optional finer bars (any :meth:`MarketData.standardize` shape) on
+            which fills and the risk path are simulated, while decisions and indicators
+            stay on the signal-grid ``data``. Its bars must share the signal bar
+            boundaries. ``None`` (default) keeps the single-grid behaviour exactly. A
+            signal-bar ``TimeExit(bars=...)`` is rejected on a two-grid run; use the
+            wall-clock ``TimeExit(duration=...)`` form instead.
         log_path: Optional experiment-log path override (§4.8); ``None`` uses the normal
             precedence (explicit → ``BACKTEST_LOG_PATH`` → default).
 
@@ -693,6 +832,21 @@ def run(
     # confidently-wrong results.
     config.validate(portfolio=isinstance(data, Mapping))
 
+    if execution_data is not None and isinstance(data, Mapping):
+        # A portfolio two-grid run keys the execution data like the signal data and needs
+        # the shared-capital path (config.portfolio); the legacy mapping-forward path hands
+        # data straight to the adapter, which has no two-grid translation.
+        if not isinstance(execution_data, Mapping):
+            raise ConfigError(
+                "for a portfolio run, execution_data must be a "
+                "{instrument_id: MarketData} mapping keyed like data"
+            )
+        if config.portfolio is None:
+            raise ConfigError(
+                "portfolio execution_data requires a PortfolioConfig (config.portfolio); "
+                "the legacy mapping path does not support two-grid execution"
+            )
+
     config = _default_settlement_currency(config)
     if isinstance(data, Mapping) and config.portfolio is not None:
         config = _resolve_portfolio_config(config)
@@ -712,13 +866,30 @@ def run(
             # Shared-capital portfolio path: every leg is delegated to the adapter, but
             # sized from one pre-split pool, and the ledgers fold into one combined result.
             # The helper applies date_range + calendar validation per leg and returns the
-            # sliced bars it actually ran on.
-            result, reference_data = _run_portfolio_backtest(
-                data, signals, config, aux_data=aux_data, adapter_cls=adapter_cls
+            # signal-grid bars and (for a two-grid run) the execution-grid bars it ran on.
+            # The up-front guard already rejected a non-mapping execution_data here, so
+            # this narrowing is exactly the validated set.
+            portfolio_execution = (
+                execution_data if isinstance(execution_data, Mapping) else None
             )
-            data_reference = PortfolioDataReference.from_market_data_mapping(
-                reference_data, config.portfolio.instrument_map
+            result, reference_data, exec_reference = _run_portfolio_backtest(
+                data,
+                signals,
+                config,
+                aux_data=aux_data,
+                execution_data=portfolio_execution,
+                adapter_cls=adapter_cls,
             )
+            if exec_reference is None:
+                data_reference = PortfolioDataReference.from_market_data_mapping(
+                    reference_data, config.portfolio.instrument_map
+                )
+            else:
+                data_reference = PortfolioDataReference.from_two_grid_mapping(
+                    reference_data,
+                    exec_reference,
+                    config.portfolio.instrument_map,
+                )
         else:
             # Legacy mapping path: forwarded as-is to a portfolio-capable adapter. The
             # single-instrument adapter contract types ``data``/``signals`` as
@@ -746,6 +917,13 @@ def run(
     else:
         md = _standardize_data(data)
         sig = _standardize_signals(signals)
+        # The unsliced signal index, so a two-grid run can bound the final included signal
+        # bar's execution span when date_range drops later bars.
+        coarse_full_index = (
+            md.timestamps
+            if (execution_data is not None and config.date_range is not None)
+            else None
+        )
 
         # §7.2: restrict the bars to the declared date_range window before the adapter sees
         # them, so the backtest only covers the requested bounds. Aligned aux_data (e.g. a
@@ -767,13 +945,45 @@ def run(
         engine_name = resolve_engine_name(config.engine)
         adapter_cls = get_engine(engine_name)
 
-        result = adapter_cls().run(md, sig, config, aux_data=aux_data)
+        if execution_data is None:
+            result = adapter_cls().run(md, sig, config, aux_data=aux_data)
+            benchmark_md = _warmup_slice_market_data(md, config.warmup_bars)
+            data_reference = DataReference.from_market_data(md, config.instrument)
+        else:
+            # Two-grid run: decisions stay on ``md``; fills and the risk path move to the
+            # execution bars. The plan expands the signals onto that grid and rewrites the
+            # timing/warm-up the adapter needs; the adapter itself is grid-agnostic.
+            plan = build_execution_plan(
+                md,
+                _standardize_data(execution_data),
+                sig,
+                aux_data,
+                execution_timing=config.execution_timing,
+                warmup_bars=config.warmup_bars,
+                exits=config.risk.exit,
+                coarse_full_index=coarse_full_index,
+            )
+            # §4.4: the execution bars must also fall where the calendar says the market is
+            # open — they are the bars the fills actually happen on.
+            validate_in_session(plan.data, resolve_calendar(config.instrument))
+            adapter_config = replace(
+                config,
+                execution_timing=plan.execution_timing,
+                warmup_bars=plan.warmup_bars,
+            )
+            result = adapter_cls().run(
+                plan.data, plan.signals, adapter_config, aux_data=plan.aux_data
+            )
+            # The adapter ran with the internally rewritten timing/warm-up; the result must
+            # report the caller's config, not those translations.
+            result = replace(result, config=config)
+            benchmark_md = _warmup_slice_market_data(plan.data, plan.warmup_bars)
+            data_reference = _two_grid_reference(md, plan.data, config.instrument)
 
         # §10: the benchmark comparison (excess return, information ratio) assumes the
         # benchmark and strategy curves line up positionally, bar for bar. The adapter
         # already warm-up-slices the strategy outputs, so build the benchmark from the same
         # warmup-excluded bars — not the raw (or merely date_range-sliced) input.
-        benchmark_md = _warmup_slice_market_data(md, config.warmup_bars)
         benchmark = build_benchmark(config.benchmark, benchmark_md)
         # Attach the benchmark to the result. Benchmark and strategy curves are
         # positionally aligned (both warm-up / date-range sliced), so the strategy
@@ -788,7 +998,6 @@ def run(
                 index=result.equity_curve.index,
             )
         result = replace(result, benchmark=benchmark, stats=stats_view)
-        data_reference = DataReference.from_market_data(md, config.instrument)
 
     # §4.8: unconditional, every run — single-instrument or portfolio. This is reached on
     # both branches above (the early `return` was removed) so no run category is silently

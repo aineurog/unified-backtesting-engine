@@ -21,7 +21,7 @@ __all__ = ["build_portfolio", "vbt"]
 try:  # pragma: no cover - exercised only when vectorbt is installed
     import vectorbt as vbt
 except ImportError:  # pragma: no cover
-    vbt = None
+    vbt = None  # type: ignore[assignment]
 
 
 def build_portfolio(

@@ -31,6 +31,11 @@ config = ube.BacktestConfig(
   that it is a mapping; each adapter validates its own supported keys.
 - `date_range=(start, end)` bounds the run inclusively.
 - `warmup_bars` excludes leading bars from derived result views.
+- `execution_timing` (`"next_open"` default, `"next_close"`, or `"same_close"`)
+  is where a decision made at bar `t`'s close fills, measured on the signal
+  timeframe. Optional finer execution bars are passed separately as
+  `ube.run(..., execution_data=...)`, not on the config; see
+  [execution timing](data-and-signals.md#execution-timing).
 - `compute_stats` (default `True`) controls the eager `result.stats` pass. Set it
   `False` to skip statistics per run while still building and attaching the benchmark
   and every other result view. Unlike `ube.stats.set_enabled(False)`, it is per run
