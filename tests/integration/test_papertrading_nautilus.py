@@ -888,6 +888,62 @@ def test_crypto_perp_touched_stop_loss_fills_at_level() -> None:
     assert abs(closed[0].exit_price - 98.0) < 1e-6
 
 
+def test_crypto_perp_touched_stop_same_bar_reversal_is_not_dropped() -> None:
+    """A touched SL and a same-bar reversal are both kept: close at the level, then open
+    the opposite side on the next bar — matching the backtest, which fills the native
+    stop intra-bar and still applies the bar's signal. Regression for the paper-only drop.
+
+    Entry fills bar 1 at 100, SL 2% → level 98. Bar 2 wicks to 97 (touched) while the
+    target flips long→short on the same bar (``1 → -1`` = long_exit + short_entry). The
+    paper engine must book the stop at 98 and open the short at bar 3's open, not lose it.
+    """
+    md = MarketData.from_records(
+        [
+            {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0,
+             "volume": 1000.0, "timestamp": "2024-01-01T00:00:00Z"},
+            {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5,
+             "volume": 1000.0, "timestamp": "2024-01-01T01:00:00Z"},
+            {"open": 100.5, "high": 101.0, "low": 97.0, "close": 99.0,
+             "volume": 1000.0, "timestamp": "2024-01-01T02:00:00Z"},
+            {"open": 99.0, "high": 99.5, "low": 98.5, "close": 99.0,
+             "volume": 1000.0, "timestamp": "2024-01-01T03:00:00Z"},
+            {"open": 99.0, "high": 99.5, "low": 98.5, "close": 99.0,
+             "volume": 1000.0, "timestamp": "2024-01-01T04:00:00Z"},
+            {"open": 99.0, "high": 99.5, "low": 98.5, "close": 99.0,
+             "volume": 1000.0, "timestamp": "2024-01-01T05:00:00Z"},
+        ]
+    )
+    # long_entry@0, flip long->short@2 (same bar as the touched stop), short_exit@4.
+    signals = from_target(np.array([1, 1, -1, -1, 0, 0]))
+    cfg = _exit_cfg(StopLoss(percent=0.02))
+    state = init(cfg)
+
+    _, events = step(md, signals, state, cfg)
+
+    instr = cfg.base.instrument
+    paper = trades(state.ledger, instruments={instr.symbol: instr})
+    got = [(t.side, t.exit_reason) for t in paper]
+    # Both round-trips survive: the long stops out, the same-bar reversal opens short.
+    assert got == [(1, "stop_loss"), (-1, "signal")]
+
+    stop_fill = next(
+        e for e in events
+        if e.event_type == EventType.FILL and e.exit_reason == "stop_loss"
+    )
+    assert abs(stop_fill.price - 98.0) < 1e-6
+    short_entry = next(
+        e for e in events
+        if e.event_type == EventType.FILL and e.side == -1 and e.exit_reason is None
+    )
+    assert abs(short_entry.price - 99.0) < 1e-6
+
+    # Parity: the nautilus backtest keeps the reversal too, so the two agree.
+    from ube.adapters.nautilus_adapter.adapter import NautilusAdapter
+
+    bt = NautilusAdapter().run(md, signals, cfg.base)
+    assert [(t.side, t.exit_reason) for t in bt.trades] == got
+
+
 def test_crypto_perp_trailing_stop_activation_holds_static_stop() -> None:
     """An activated trailing stop is a static entry stop until the move arms it.
 

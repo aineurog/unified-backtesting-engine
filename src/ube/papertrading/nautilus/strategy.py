@@ -607,6 +607,31 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
                     action=f"exit_{reason}",
                 )
             )
+            # A ``touched`` stop/target fills natively *inside* the bar in the backtest, so
+            # the position is flat before the bar's signal is applied and a same-bar
+            # reversal still opens on the next bar there. This backend models the touched
+            # exit as a next-bar close decision, so without carrying the reversal forward
+            # the same-bar signal would be dropped — a paper/backtest divergence. Close-only
+            # exits (``level is None``, incl. TimeExit) deliberately drop the signal, which
+            # is what the backtest actor does. Only a full close can carry a reversal; a
+            # partial scale-out leaves a position open.
+            after_exit_side = 0
+            if (
+                exit_level_price is not None
+                and fraction >= 1.0 - 1e-12
+                and (le or lx or se or sx)
+            ):
+                action = decide_action(
+                    self._sim_side,
+                    long_entry=le,
+                    long_exit=lx,
+                    short_entry=se,
+                    short_exit=sx,
+                    allow_short=not self.config.no_short,
+                    policy=self.config.on_opposite_signal,
+                )
+                if action == "reverse":
+                    after_exit_side = -int(self._sim_side)
             self._queue_decision(
                 {
                     "kind": "exit",
@@ -615,6 +640,7 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
                     "level": (
                         None if exit_level_price is None else float(exit_level_price)
                     ),
+                    "after_exit_side": after_exit_side,
                     "ts": int(self._hist_ts),
                 },
                 exec_price,
@@ -730,12 +756,24 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         """
         kind = pending.get("kind")
         if kind == "exit":
+            after_exit_side = int(pending.get("after_exit_side", 0) or 0)
+            # Fill lag: the entry has not landed yet, so ``_execute_risk_exit`` stashes the
+            # exit against it; there is no established position to reverse here.
+            lagged = self._sim_qty <= 0 and self._pending_open_qty > 0
             self._execute_risk_exit(
                 str(pending.get("reason", "")),
                 float(pending.get("fraction", 1.0)),
                 None if pending.get("level") is None else float(pending["level"]),
                 exec_price,
             )
+            # Touched exit + same-bar reversal: close at the level (done above), then open
+            # the saved opposite side on this execution bar — mirroring the backtest, where
+            # the native stop fills intra-bar and the signal reopens on the same schedule.
+            if after_exit_side != 0 and not lagged:
+                self._submit_open(after_exit_side, exec_price)
+                self._entry_bar = len(self._bars) - 1
+                self._entry_price = self._slipped(exec_price, after_exit_side)
+                self._last_funding_ns = self._hist_ts
             return
         close_first = kind in ("close", "reverse")
         desired = int(pending.get("side", 0)) if kind in ("open", "reverse") else 0
