@@ -20,6 +20,7 @@ from ube.core.risk import (
     StopLoss,
     TakeProfit,
     TimeExit,
+    TouchedLevel,
     TrailingStop,
     atr,
     atr_stop_level,
@@ -30,6 +31,7 @@ from ube.core.risk import (
     exit_triggered,
     first_reached_exit,
     is_triggered,
+    open_precedence_exit,
     risk_reward_initial_risk_distance,
     risk_reward_take_profit_level,
     scale_out_fraction,
@@ -840,6 +842,77 @@ def test_first_reached_exit_labels_a_swept_bar_take_profit_not_stop_loss():
     sl, tp = entry * 1.0002, entry * (1 - 0.0005)  # short: stop above, target below
     open_ = tp + 0.00001  # opened near the target, so the target prints first
     assert first_reached_exit([sl, tp], open_price=open_) == 1
+
+
+# ---------------------------------------------------------------------------
+# open_precedence_exit (§8, next_open open-anchored precedence).
+# ---------------------------------------------------------------------------
+
+
+def test_open_precedence_signal_wins_when_no_level_is_gapped():
+    # The open sits between the stop and the target: neither level is crossed yet, so a
+    # closing signal (which fills at the open, before any intra-bar touch) closes it.
+    touched = [
+        TouchedLevel("stop_loss", 95.0, target=False),
+        TouchedLevel("take_profit", 105.0, target=True),
+    ]
+    assert open_precedence_exit(
+        side=1, open_price=100.0, touched=touched, signal_closes=True
+    ) == ("signal", 100.0)
+
+
+def test_open_precedence_returns_none_without_gap_or_signal():
+    touched = [TouchedLevel("stop_loss", 95.0, target=False)]
+    assert (
+        open_precedence_exit(side=1, open_price=100.0, touched=touched, signal_closes=False)
+        is None
+    )
+
+
+def test_open_precedence_gap_stop_fills_at_open_price_not_level_long():
+    # A long opens *below* its stop -> the stop is already crossed at the open, so it
+    # fills at the open (95), not at the nicer trigger (98): a real resting stop on a gap.
+    touched = [TouchedLevel("stop_loss", 98.0, target=False)]
+    assert open_precedence_exit(
+        side=1, open_price=95.0, touched=touched, signal_closes=True
+    ) == ("stop_loss", 95.0)
+
+
+def test_open_precedence_gap_target_fills_at_open_price_long():
+    touched = [TouchedLevel("take_profit", 102.0, target=True)]
+    assert open_precedence_exit(
+        side=1, open_price=104.0, touched=touched, signal_closes=True
+    ) == ("take_profit", 104.0)
+
+
+def test_open_precedence_gap_stop_and_target_mirror_for_short():
+    # A short's stop is above / target below; gaps mirror the long cases.
+    assert open_precedence_exit(
+        side=-1,
+        open_price=105.0,
+        touched=[TouchedLevel("stop_loss", 102.0, target=False)],
+        signal_closes=True,
+    ) == ("stop_loss", 105.0)
+    assert open_precedence_exit(
+        side=-1,
+        open_price=97.0,
+        touched=[TouchedLevel("take_profit", 99.0, target=True)],
+        signal_closes=True,
+    ) == ("take_profit", 97.0)
+
+
+def test_open_precedence_gap_beats_the_signal():
+    # Even with a closing signal, a level the open already crossed is what fires — the
+    # gap happened first in time.
+    touched = [TouchedLevel("stop_loss", 98.0, target=False)]
+    assert open_precedence_exit(
+        side=1, open_price=97.0, touched=touched, signal_closes=True
+    ) == ("stop_loss", 97.0)
+
+
+def test_open_precedence_rejects_a_non_positive_open():
+    with pytest.raises(ConfigError):
+        open_precedence_exit(side=1, open_price=0.0, touched=[], signal_closes=True)
 
 
 # ---------------------------------------------------------------------------

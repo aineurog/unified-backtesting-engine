@@ -944,6 +944,157 @@ def test_crypto_perp_touched_stop_same_bar_reversal_is_not_dropped() -> None:
     assert [(t.side, t.exit_reason) for t in bt.trades] == got
 
 
+def _reversal_exec_bar_md(exec_open: float, exec_low: float, exec_close: float) -> MarketData:
+    """Long entry fills bar 1 @100, reversal decided bar 2, executes bar 3.
+
+    The caller shapes bar 3 — its open decides whether a touched stop is pre-empted
+    (no gap: open above the 98 level) or gapped (open below it). ``next_open`` means bar
+    2's flip (``1 -> -1``) executes at bar 3's open.
+    """
+    return MarketData.from_records(
+        [
+            {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0,
+             "volume": 1000.0, "timestamp": "2024-01-01T00:00:00Z"},
+            {"open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0,
+             "volume": 1000.0, "timestamp": "2024-01-01T01:00:00Z"},  # entry @100
+            {"open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0,
+             "volume": 1000.0, "timestamp": "2024-01-01T02:00:00Z"},  # reversal decision
+            {"open": exec_open, "high": 100.5, "low": exec_low, "close": exec_close,
+             "volume": 1000.0, "timestamp": "2024-01-01T03:00:00Z"},  # exec bar
+            {"open": exec_close, "high": max(exec_close, 99.5), "low": min(exec_close, 99.0),
+             "close": exec_close, "volume": 1000.0, "timestamp": "2024-01-01T04:00:00Z"},
+            {"open": exec_close, "high": max(exec_close, 99.5), "low": min(exec_close, 99.0),
+             "close": exec_close, "volume": 1000.0, "timestamp": "2024-01-01T05:00:00Z"},
+        ]
+    )
+
+
+def _fills(events):
+    return [
+        (e.side, float(e.price), e.exit_reason)
+        for e in events
+        if e.event_type == EventType.FILL
+    ]
+
+
+def test_nautilus_backtest_open_signal_preempts_intrabar_stop() -> None:
+    """next_open: a reversal at the open pre-empts an intra-bar stop touch.
+
+    Long @100, SL 2% → level 98. The reversal (decided bar 2) executes bar 3, whose open
+    is 100 and whose low wicks to 97 — through the stop. Because the signal fills at the
+    **open** (100), which precedes any intra-bar price, the long must close at the open as
+    a **signal**, not at the 98 level, and the short must open at 100. The old behavior
+    booked an impossible hybrid — exit at 98 *and* reverse at 100 in the same bar.
+    """
+    md = _reversal_exec_bar_md(exec_open=100.0, exec_low=97.0, exec_close=99.5)
+    signals = from_target(np.array([1, 1, -1, -1, -1, 0]))
+    cfg = _exit_cfg(StopLoss(percent=0.02))
+
+    from ube.adapters.nautilus_adapter.adapter import NautilusAdapter
+
+    bt = NautilusAdapter().run(md, signals, cfg.base)
+    bt_fills = _fills(bt.ledger.events)
+
+    # The long closes as a signal at the open; no native stop fires (it was pre-empted).
+    assert [(t.side, t.exit_reason) for t in bt.trades] == [(1, "signal")]
+    assert not any(reason == "stop_loss" for _side, _px, reason in bt_fills)
+    long_exit = [px for side, px, reason in bt_fills if side == -1 and reason == "signal"]
+    assert long_exit and all(px > 99.0 for px in long_exit)
+    # The reversal opened short at the open (side -1, no exit reason).
+    short_entry = [px for side, px, reason in bt_fills if side == -1 and reason is None]
+    assert short_entry and all(px > 99.0 for px in short_entry)
+
+    # Paper agrees: the long closes as a signal at the open, and it also opens short.
+    state = init(cfg)
+    _, events = step(md, signals, state, cfg)
+    instr = cfg.base.instrument
+    closed = trades(state.ledger, instruments={instr.symbol: instr})
+    assert [(t.side, t.exit_reason) for t in closed] == [(1, "signal")]
+    paper_fills = _fills(events)
+    assert abs(
+        next(px for side, px, reason in paper_fills if side == -1 and reason == "signal") - 100.0
+    ) < 1e-6
+
+
+def test_nautilus_backtest_adjacent_reversal_preempts_just_submitted_stop() -> None:
+    """next_open: a reversal executing the bar *after* entry still pre-empts the stop.
+
+    The long enters bar 1; the flip ``1 -> -1`` is decided on that same entry bar and so
+    executes the adjacent bar 2, whose low (97) wicks through the 98 stop. The stop is
+    submitted on the entry bar and is not yet in the order cache when the pre-emption
+    cancels it — the held-order fallback in ``_cancel_live_exits`` must still cancel it
+    before bar 2 matching. Otherwise the stop fills at 98 while the reversal shorts at the
+    100 open: the impossible hybrid this whole model removes.
+    """
+    md = MarketData.from_records(
+        [
+            {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0,
+             "volume": 1000.0, "timestamp": "2024-01-01T00:00:00Z"},
+            {"open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0,
+             "volume": 1000.0, "timestamp": "2024-01-01T01:00:00Z"},  # entry; flip decided
+            {"open": 100.0, "high": 100.5, "low": 97.0, "close": 99.5,
+             "volume": 1000.0, "timestamp": "2024-01-01T02:00:00Z"},  # reversal exec; wick < 98
+            {"open": 99.5, "high": 99.5, "low": 99.0, "close": 99.5,
+             "volume": 1000.0, "timestamp": "2024-01-01T03:00:00Z"},
+            {"open": 99.5, "high": 99.5, "low": 99.0, "close": 99.5,
+             "volume": 1000.0, "timestamp": "2024-01-01T04:00:00Z"},
+            {"open": 99.5, "high": 99.5, "low": 99.0, "close": 99.5,
+             "volume": 1000.0, "timestamp": "2024-01-01T05:00:00Z"},
+        ]
+    )
+    signals = from_target(np.array([1, -1, -1, -1, 0, 0]))
+    cfg = _exit_cfg(StopLoss(percent=0.02))
+
+    from ube.adapters.nautilus_adapter.adapter import NautilusAdapter
+
+    bt = NautilusAdapter().run(md, signals, cfg.base)
+    bt_fills = _fills(bt.ledger.events)
+
+    # No native stop fills at the 98 level: the just-submitted stop was cancelled in time.
+    assert not any(reason == "stop_loss" and px < 99.0 for _side, px, reason in bt_fills)
+    assert (bt.trades[0].side, bt.trades[0].exit_reason) == (1, "signal")
+    long_exit = [px for side, px, reason in bt_fills if side == -1 and reason == "signal"]
+    assert long_exit and all(px > 99.0 for px in long_exit)
+    short_entry = [px for side, px, reason in bt_fills if side == -1 and reason is None]
+    assert short_entry and all(px > 99.0 for px in short_entry)
+
+
+def test_nautilus_backtest_gap_through_stop_exits_at_open_as_stop_loss() -> None:
+    """next_open: a gap through the stop fires it at the open price, not the level.
+
+    Same shape, but bar 3 **opens at 97**, below the 98 stop — a gap. A resting stop is
+    already crossed at the open, so it triggers there and fills at the open price (worse
+    than the 98 level), labelled ``stop_loss``; the reversal then opens short at 97. This
+    is the one case where a touched level wins over the open signal — because the gap
+    happened *at* the open. Both engines must attribute the close to ``stop_loss``.
+    """
+    md = _reversal_exec_bar_md(exec_open=97.0, exec_low=96.0, exec_close=99.0)
+    signals = from_target(np.array([1, 1, -1, -1, -1, 0]))
+    cfg = _exit_cfg(StopLoss(percent=0.02))
+
+    from ube.adapters.nautilus_adapter.adapter import NautilusAdapter
+
+    bt = NautilusAdapter().run(md, signals, cfg.base)
+    long_trade = bt.trades[0]
+    assert (long_trade.side, long_trade.exit_reason) == (1, "stop_loss")
+    # The gap exit books at the open (97), never at the 98 level (nor better).
+    assert long_trade.exit_price < 98.0
+    bt_fills = _fills(bt.ledger.events)
+    short_entry = [px for side, px, reason in bt_fills if side == -1 and reason is None]
+    assert short_entry and all(px < 98.0 for px in short_entry)
+
+    state = init(cfg)
+    _, events = step(md, signals, state, cfg)
+    instr = cfg.base.instrument
+    paper = trades(state.ledger, instruments={instr.symbol: instr})
+    assert (paper[0].side, paper[0].exit_reason) == (1, "stop_loss")
+    assert abs(paper[0].exit_price - 97.0) < 1e-6
+    paper_exit = next(
+        px for side, px, reason in _fills(events) if side == -1 and reason == "stop_loss"
+    )
+    assert abs(paper_exit - 97.0) < 1e-6
+
+
 def test_crypto_perp_trailing_stop_activation_holds_static_stop() -> None:
     """An activated trailing stop is a static entry stop until the move arms it.
 

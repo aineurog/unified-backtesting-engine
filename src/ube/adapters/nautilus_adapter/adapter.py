@@ -364,6 +364,7 @@ class NautilusAdapter(EngineAdapter):
                 signal_map=signal_map,
                 asset_class=config.instrument.asset_class,
                 decision_bar_offset=decision_offset,
+                fill_at_open=(timing == "next_open"),
             ),
             market_data=data,
             sizing=config.risk.sizing,

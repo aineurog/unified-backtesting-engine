@@ -67,6 +67,8 @@ __all__ = [
     "is_triggered",
     "exit_triggered",
     "first_reached_exit",
+    "TouchedLevel",
+    "open_precedence_exit",
     "scale_out_fraction",
     "scale_out_plan",
 ]
@@ -1040,6 +1042,71 @@ def first_reached_exit(
     if not ranked:
         return None
     return min(ranked)[1]
+
+
+@dataclass(frozen=True)
+class TouchedLevel:
+    """One live touched exit, as the open-anchored rule needs it (§8).
+
+    ``target`` distinguishes a take-profit (fires when the open is on the profit side)
+    from a stop (fires when the open is through the loss side); ``reason`` is the exit
+    label the fill carries (``"stop_loss"``, ``"take_profit"``, ...).
+    """
+
+    reason: str
+    level: float
+    target: bool
+
+
+def open_precedence_exit(
+    *,
+    side: object,
+    open_price: object,
+    touched: Sequence[TouchedLevel],
+    signal_closes: bool,
+) -> tuple[str, float] | None:
+    """Which exit fills at the bar's OPEN under ``execution_timing="next_open"`` (§8).
+
+    Under ``next_open`` a signal is an order that executes at the bar's open. A touched
+    stop/target can only be reached *after* the open, so it cannot pre-empt that order —
+    the single exception is a **gap**: if the bar opens at or beyond a level, that level
+    is already crossed at the open and fires there, at the **open price** (worse than the
+    level, exactly what a resting stop experiences on a gap). This makes the outcome a
+    function of the bar's open alone, never of OHLC's unknowable intra-bar path, and it
+    removes the impossible "exit at the stop level *and* reverse at the open" hybrid no
+    real broker could print.
+
+    ``touched`` lists the live touched exits; ``signal_closes`` says whether a
+    closing/reversal signal executes on this bar.
+
+    Returns:
+        ``(reason, price)`` of the fill that closes the position at the open — the gapped
+        risk exit at the open price, else ``("signal", open_price)`` — or ``None`` when
+        there is neither a gap nor a closing signal, so the caller falls back to intra-bar
+        matching (no bar-open event closes the position).
+    """
+    s = _validate_side(side)
+    op = _validate_positive(open_price, "open_price")
+    gapped: list[tuple[float, str]] = []
+    for t in touched:
+        lv = float(t.level)
+        if not math.isfinite(lv) or lv <= 0.0:
+            continue
+        if t.target:
+            crossed = op >= lv if s > 0 else op <= lv
+        elif s > 0:
+            crossed = op <= lv
+        else:
+            crossed = op >= lv
+        if crossed:
+            gapped.append((abs(op - lv), t.reason))
+    if gapped:
+        # A single open can only be past one side, but rank defensively so an exact tie
+        # stays deterministic (nearest the open, then insertion order).
+        return min(gapped)[1], op
+    if signal_closes:
+        return "signal", op
+    return None
 
 
 # ---------------------------------------------------------------------------

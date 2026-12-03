@@ -52,6 +52,7 @@ ENGINE_TESTS: dict[str, tuple[str, ...]] = {
     "parity/test_nautilus_parity.py": ("nautilus",),
     "parity/test_paper_nautilus_consistency.py": ("nautilus",),
     "parity/test_cross_engine_parity.py": ("vectorbt", "backtrader", "nautilus"),
+    "parity/test_same_bar_precedence.py": ("vectorbt", "backtrader", "nautilus"),
     "parity/test_portfolio_consistency.py": ("vectorbt", "backtrader", "nautilus"),
     "unit/test_nautilus_fold_order.py": ("nautilus",),
 }

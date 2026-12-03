@@ -247,6 +247,36 @@ engines can still report different prices/timing because their native fill model
 differ. Compare `fill` events before comparing derived tables (see
 [Troubleshooting](troubleshooting.md)).
 
+#### Signals vs. touched exits on the same bar (`next_open`)
+
+Under the default `execution_timing="next_open"` a signal executes at the **open**
+of the execution bar. A touched stop/target, by contrast, can only be reached
+*after* the open — price has to travel there. So a closing/reversal signal that
+lands on the same bar as an intra-bar stop/target touch **wins**, and the position
+leaves at the open, not at the level:
+
+* **No gap** — the open is on the normal side of every level. The signal fills at
+  the open; an intra-bar touch that a real broker would never have reached is
+  discarded. The nautilus backtest and paper engines both book this (the shared
+  rule lives in `ube.core.risk.open_precedence_exit`).
+* **Gap** — the open is already at/beyond a level (a long opens at or below its
+  stop, or at or above its target). That level triggers at the open and fills at
+  the **open price** (worse than the level), labelled with its risk reason
+  (`stop_loss`/`take_profit`); the signal then reverses at the open. This is the
+  one case where a level beats the signal, because the gap happened *at* the open.
+
+This removes the physically impossible "exit at the stop level **and** reverse at
+the open in the same bar" sequence some engines previously printed.
+
+**Known divergence.** `vectorbt` uses a conservative stop-first model: a same-bar
+stop fills at its level and deliberately drops the same-bar reversal. That is never
+optimistic, so it is left as-is and is tolerated by the parity validity tests.
+`backtrader` already exits at the open on
+such a bar; on a *gap* it labels the exit `signal` rather than the risk reason
+(same price, different label). The parity suite (`tests/parity/test_same_bar_precedence.py`)
+asserts the physically-realisable invariant across engines rather than forcing this
+edge case to identical labels.
+
 ## Cost Model
 
 `CostModel` rates are fractions, not percentages: `0.001` is 0.1%. Each field

@@ -52,6 +52,13 @@ Trigger timing notes (probe-verified against Nautilus 1.221.0 backtest matching)
 * Touched exits trigger before the bar's close-time work (§8: intra-bar precedes
   close-time). On the entry bar the position opens at the close, so the entry-bar trigger
   row is ignored (a stop is live from the next bar).
+* Signal-vs-touched precedence (``next_open`` only): a closing/reversal signal fills at the
+  execution bar's **open** and so pre-empts an intra-bar stop/target touch (price cannot
+  reach the level before the open). Nautilus matches resting orders intra-bar *before*
+  ``on_bar`` runs, so the touched orders are cancelled at the end of the prior bar
+  (:meth:`_maybe_arm_open_preemption`) and the open is resolved by the shared core rule
+  :func:`~ube.core.risk.exits.open_precedence_exit`: a gap through a level fires it at the
+  open price, otherwise the signal wins (:meth:`_handle_open_preemption`).
 
 Documented divergences (parity note): Nautilus's intra-bar matching is *target-first* —
 on a bar that crosses both a stop and a target, the LIMIT fills before the STOP, whereas
@@ -102,9 +109,11 @@ from ube.core.risk.exits import (
     StopLoss,
     TakeProfit,
     TimeExit,
+    TouchedLevel,
     TrailingStop,
     exit_atr_config,
     exit_level,
+    open_precedence_exit,
     scale_out_plan,
 )
 from ube.core.risk.sizing import (
@@ -122,6 +131,22 @@ __all__ = [
 
 #: The 4-column signal row for "no signal on this bar".
 _NO_SIGNAL: tuple[bool, bool, bool, bool] = (False, False, False, False)
+
+def _signal_closes_and_reopens(
+    signals: tuple[bool, bool, bool, bool], side: int, allow_short: bool
+) -> tuple[bool, int]:
+    """What a next_open signal row does to a ``side`` position: ``(closes, reopen_side)``.
+
+    Mirrors :meth:`UbeActor._apply_signal` exactly, so the open pre-emption decision can
+    never drift from the signal handling it pre-empts.
+    """
+    le, lx, se, sx = signals
+    if side > 0 and (lx or se):
+        return True, (-1 if (se and allow_short) else 0)
+    if side < 0 and (sx or le):
+        return True, (1 if le else 0)
+    return False, 0
+
 
 #: `RiskConfig.exit` type -> §4.6 exit_reason string.
 _EXIT_REASONS: dict[type, str] = {
@@ -152,6 +177,12 @@ class UbeActorConfig(StrategyConfig):  # type: ignore[misc]
     #: (the signal map is shifted so the actor acts on the bar *after* the decision). Used
     #: to stamp ``signal_evaluated`` and evaluate close-time triggers on the decision bar.
     decision_bar_offset: int = 0
+    #: ``True`` for ``execution_timing="next_open"``: the adapter feeds bars whose close is
+    #: the real open, so a market order fills at the open. Under this timing a closing /
+    #: reversal signal executes at the open and therefore pre-empts an intra-bar touched
+    #: stop/target (which can only be reached *after* the open); the sole exception is a
+    #: gap through the level at the open (see :func:`open_precedence_exit` in core.risk).
+    fill_at_open: bool = False
 
     @property
     def signals(self) -> dict[int, tuple[bool, bool, bool, bool]]:
@@ -219,6 +250,18 @@ class UbeActor(Strategy):  # type: ignore[misc]
         self._ts_to_index: dict[int, int] = {
             int(ts_ns[i]): i for i in range(market_data.n_bars)
         }
+        # Per-index shifted signal lookup, so the actor can peek at the *next* bar's
+        # already-scheduled signal (a decision made no later than this bar — never a price
+        # lookahead) to pre-empt an intra-bar stop under ``next_open``.
+        self._signal_by_idx: list[tuple[bool, bool, bool, bool]] = [
+            config.signal_map.get(int(ts_ns[i]), _NO_SIGNAL)
+            for i in range(market_data.n_bars)
+        ]
+        # Open pre-emption state (next_open only): armed for bar ``_preempt`` with the
+        # touched exits that were cancelled and the side to reopen after the open close.
+        self._preempt: int | None = None
+        self._preempt_touched: list[TouchedLevel] = []
+        self._preempt_reopen: int = 0
         self._bar_count = 0
         self._instrument: Any = None
         self._book: _Book | None = None
@@ -254,6 +297,18 @@ class UbeActor(Strategy):  # type: ignore[misc]
         idx = self._index_for(bar)
         self._bar_count += 1
 
+        # Under next_open a closing/reversal signal pre-empts an intra-bar touched exit
+        # (the signal fills at the open, before any level can be reached); resolve that
+        # at the open — gapped level at the open price, else the signal — and skip the
+        # regular signal handling for this bar. A stale, unconsumed arm is dropped.
+        if self._preempt is not None and self._preempt < idx:
+            self._preempt = None
+            self._preempt_touched = []
+            self._preempt_reopen = 0
+        if self._handle_open_preemption(bar, idx):
+            self._maybe_arm_open_preemption(idx)
+            return
+
         # A touched exit may have closed the position intra-bar; clean stale siblings
         # so they cannot fill against a later position (§4.5 item 4).
         if self._book is not None and self._open_position() is None:
@@ -272,6 +327,7 @@ class UbeActor(Strategy):  # type: ignore[misc]
             self._apply_signal(self._lookup_signal(bar), bar, idx)
 
         self._maintain_exits(bar, idx)
+        self._maybe_arm_open_preemption(idx)
 
     def on_order_filled(self, event: OrderFilled) -> None:
         reason = self._fill_reasons.get(str(event.client_order_id))
@@ -365,6 +421,92 @@ class UbeActor(Strategy):  # type: ignore[misc]
 
         if action != "hold":
             self._record_signal_evaluation(idx, action)
+
+    def _maybe_arm_open_preemption(self, idx: int) -> None:
+        """Cancel intra-bar touched exits before a next_open signal acts at the next open.
+
+        Nautilus matches resting stops/limits *intra-bar before* ``on_bar`` runs, so a
+        stop touched on the execution bar would close at its level even though the
+        closing/reversal signal fills at that bar's **open** (which precedes any intra-bar
+        price). To let the open win, the working touched orders are cancelled at the end
+        of this bar when the next bar carries such a signal; ``_handle_open_preemption``
+        then resolves the open (gap -> level's reason at the open price, else the signal).
+        Only ``next_open`` needs this — under ``next_close`` the fill *is* the close, so
+        §8's intra-bar-precedes-close-time ordering already holds.
+        """
+        cfg = cast(UbeActorConfig, self.config)
+        if not cfg.fill_at_open or self._book is None:
+            return
+        book = self._book
+        # The position may still be a pending fill on its entry bar (the book is created
+        # synchronously in ``_open``, before the fill lands in the cache) — arm off the
+        # book then too, so a reversal executing the bar right after entry is pre-empted.
+        if self._open_position() is None and book.created_bar != idx:
+            return
+        nxt = idx + 1
+        if nxt >= len(self._signal_by_idx):
+            return
+        closes, reopen = _signal_closes_and_reopens(
+            self._signal_by_idx[nxt], book.side, self._allow_short
+        )
+        if not closes:
+            return
+        # Pre-emption resolves the whole position at the open, so it is only valid when the
+        # working touched exits are full-close. A partial scale-out take-profit closes a
+        # fraction at its level; cancelling it and closing 100% at the open would mislabel
+        # that fraction. Leave partials to native matching and skip (the pre-existing path).
+        if any(live.fraction < 1.0 - 1e-12 for live in book.live.values()):
+            return
+        # The trigger Nautilus will match on bar ``nxt`` is the one set at submission (on
+        # the entry bar) or ratcheted by ``_maintain_exits`` to ``levels[idx - offset]``.
+        level_idx = book.entry_bar if idx == book.entry_bar else idx - int(
+            cfg.decision_bar_offset
+        )
+        touched: list[TouchedLevel] = []
+        for live in book.live.values():
+            if live.levels is None or not (0 <= level_idx < live.levels.size):
+                continue
+            level = float(live.levels[level_idx])
+            if math.isfinite(level) and level > 0.0:
+                touched.append(TouchedLevel(live.reason, level, live.limit))
+        if not touched:
+            return
+        self._cancel_live_exits()
+        self._preempt = nxt
+        self._preempt_touched = touched
+        self._preempt_reopen = reopen
+
+    def _handle_open_preemption(self, bar: Bar, idx: int) -> bool:
+        """Resolve signal-vs-touched precedence at this bar's open (next_open timing)."""
+        if self._preempt != idx:
+            return False
+        self._preempt = None
+        touched = self._preempt_touched
+        reopen = self._preempt_reopen
+        self._preempt_touched = []
+        self._preempt_reopen = 0
+        position = self._open_position()
+        if position is None:
+            return False
+        side = 1 if position.is_long else -1
+        resolved = open_precedence_exit(
+            side=side,
+            open_price=float(bar.open.as_double()),
+            touched=touched,
+            signal_closes=True,
+        )
+        if resolved is None:  # signal_closes=True guarantees a result; guard for mypy.
+            return False
+        reason, _price = resolved
+        # The close market order fills at the bar's close, which the adapter sets equal to
+        # the real open for next_open — so the exit books at the open, gap or not.
+        self._submit_close(reason, ts=int(bar.ts_event))
+        action = "long_exit" if side > 0 else "short_exit"
+        if reopen != 0:
+            self._open(reopen, bar, idx)
+            action = "short_entry" if reopen < 0 else "long_entry"
+        self._record_signal_evaluation(idx, action)
+        return True
 
     def _record_signal_evaluation(self, idx: int, action: str) -> None:
         """Stamp a signal evaluation on the *decision* bar (never before the first bar)."""
@@ -721,13 +863,18 @@ class UbeActor(Strategy):  # type: ignore[misc]
             str(o.client_order_id): o
             for o in self.cache.orders_open(instrument_id=self.instrument_id)
         }
-        for cid, _live in list(self._book.live.items()):
+        for cid, live in list(self._book.live.items()):
+            # Prefer the cache's accepted order object. But an exit submitted in the same
+            # ``on_bar`` (an entry bar whose very next bar pre-empts) is not yet in the
+            # cache when we cancel — fall back to the order we submitted, so the cancel
+            # reaches the venue before the next bar's matching and the stop cannot fill.
             order = working.get(cid)
-            if order is not None:
-                try:
-                    self.cancel_order(order)
-                except Exception:  # noqa: BLE001 — already-completed orders just warn.
-                    continue
+            if order is None:
+                order = live.order
+            try:
+                self.cancel_order(order)
+            except Exception:  # noqa: BLE001 — already-completed orders just warn.
+                continue
         self._book.live.clear()
 
     def _scaled_quantity(self, size: Quantity, fraction: float) -> Quantity | None:

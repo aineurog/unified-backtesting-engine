@@ -36,11 +36,13 @@ from ube.core.risk.exits import (
     ChandelierExit,
     Exit,
     TimeExit,
+    TouchedLevel,
     TrailingStop,
     exit_atr_config,
     exit_level,
     exit_triggered,
     first_reached_exit,
+    open_precedence_exit,
     scale_out_fraction,
 )
 from ube.core.risk.sizing import floor_to_step, size_position
@@ -541,6 +543,79 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         )
         return fired[0 if pick is None else pick]
 
+    def _gap_risk_at_open(self, open_price: float) -> str | None:
+        """The live touched exit this execution bar's open already gapped through.
+
+        Under ``next_open`` a closing/reversal signal fills at the open and pre-empts any
+        intra-bar touch. The one exception is a **gap**: if the open is at/beyond a live
+        touched level, that risk exit is what closes the position (a resting stop on a
+        gap) and fills at the open price. Returns its reason so the fill is labelled
+        ``stop_loss``/``take_profit`` instead of ``signal`` — matching the backtest actor
+        — or ``None`` when no level was crossed at the open.
+        """
+        if self._execution_timing != "next_open" or self._sim_side == 0 or not self._exits:
+            return None
+        if self._entry_price is None or self._entry_bar is None:
+            return None
+        md = self._build_market_data()
+        if md is None or md.n_bars == 0:
+            return None
+        cur_bar = md.n_bars - 1
+        if cur_bar <= self._entry_bar:
+            return None
+        aux_atr: dict[str, Any] | None = None
+        if hasattr(self, "_aux_data") and self._aux_data:
+            aux_atr = self._aux_data
+        reason_of = {
+            "TakeProfit": "take_profit",
+            "ATRTakeProfit": "take_profit",
+            "RiskRewardTP": "take_profit",
+            "StopLoss": "stop_loss",
+            "ATRStop": "atr_stop",
+            "TrailingStop": "trailing_stop",
+            "ChandelierExit": "chandelier",
+        }
+        touched: list[TouchedLevel] = []
+        for cfg in self._exits:
+            if isinstance(cfg, TimeExit) or getattr(cfg, "trigger", None) != "touched":
+                continue
+            # A partial scale-out closes only a fraction; the signal close here is the
+            # whole position, so a gap through it would mislabel the rest. Ignore partials.
+            if scale_out_fraction(cfg) < 1.0 - 1e-12:
+                continue
+            reason = reason_of.get(type(cfg).__name__)
+            if reason is None:
+                continue
+            atr_series = None
+            atr_cfg = exit_atr_config(cfg)
+            if atr_cfg is not None:
+                name = atr_cfg.atr
+                if name is not None and aux_atr is not None and name in aux_atr:
+                    atr_series = self._resolve_exit_atr(
+                        str(name), aux_atr[name], md, atr_cfg.period
+                    )
+            try:
+                level = float(
+                    exit_level(
+                        cfg,
+                        market_data=md,
+                        side=self._sim_side,
+                        entry_price=self._entry_price,
+                        entry_bar=self._entry_bar,
+                        atr_series=atr_series,
+                    )[cur_bar]
+                )
+            except Exception:
+                continue
+            touched.append(TouchedLevel(reason, level, target=(reason == "take_profit")))
+        resolved = open_precedence_exit(
+            side=self._sim_side,
+            open_price=open_price,
+            touched=touched,
+            signal_closes=False,
+        )
+        return None if resolved is None else resolved[0]
+
     def on_bar(self, bar: Bar) -> None:
         if self._instrument is None:
             return
@@ -779,7 +854,13 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         desired = int(pending.get("side", 0)) if kind in ("open", "reverse") else 0
         if close_first:
             if self._sim_qty > 0:
-                self._submit_close(exec_price)
+                # next_open: a gap through a live touched level closes the position at the
+                # open as a risk exit (a resting stop on a gap), not as a plain signal.
+                gap_reason = self._gap_risk_at_open(exec_price)
+                if gap_reason is not None:
+                    self._submit_close(exec_price, exit_reason=gap_reason)
+                else:
+                    self._submit_close(exec_price)
             elif self._sim_side != 0 and self._pending_open_qty > 0:
                 # Fill lag: the prior open fill hasn't arrived yet, so ``_sim_qty`` is
                 # stale. Emit a synthetic close synchronously so the ledger's cash trail
