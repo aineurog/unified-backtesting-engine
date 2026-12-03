@@ -257,8 +257,8 @@ leaves at the open, not at the level:
 
 * **No gap** — the open is on the normal side of every level. The signal fills at
   the open; an intra-bar touch that a real broker would never have reached is
-  discarded. The nautilus backtest and paper engines both book this (the shared
-  rule lives in `ube.core.risk.open_precedence_exit`).
+  discarded. Every engine books this (the shared rule lives in
+  `ube.core.risk.open_precedence_exit`).
 * **Gap** — the open is already at/beyond a level (a long opens at or below its
   stop, or at or above its target). That level triggers at the open and fills at
   the **open price** (worse than the level), labelled with its risk reason
@@ -268,13 +268,22 @@ leaves at the open, not at the level:
 This removes the physically impossible "exit at the stop level **and** reverse at
 the open in the same bar" sequence some engines previously printed.
 
-**Known divergence.** `vectorbt` uses a conservative stop-first model: a same-bar
-stop fills at its level and deliberately drops the same-bar reversal. That is never
-optimistic, so it is left as-is and is tolerated by the parity validity tests.
-`backtrader` already exits at the open on
-such a bar; on a *gap* it labels the exit `signal` rather than the risk reason
-(same price, different label). The parity suite (`tests/parity/test_same_bar_precedence.py`)
-asserts the physically-realisable invariant across engines rather than forcing this
+**vectorbt.** The native VectorBT fold uses a conservative stop-first model: a
+same-bar stop fills at its level and drops any same-bar reversal. Rather than
+expose that as an engine-specific divergence, the adapter re-implements the rule
+above when `execution_timing="next_open"`: at the leg's resolved exit bar it calls
+`open_precedence_exit`, reprices the close to the open (labelling a gap through a
+level with its risk reason), and — when the signal reverses — synthesises the
+dropped opposite leg at the same open. The synthesised leg's realised PnL is folded
+into the running equity that sizes later entries, so the ledger stays correct from
+that bar on. `next_close`/`same_close` are unchanged: there the signal fill *is* the
+close, so intra-bar touches legitimately precede it.
+
+**Labels.** `backtrader` exits at the open on such a bar but, on a *gap*, labels
+the exit `signal` rather than the risk reason (same price, different label). The
+parity suite (`tests/parity/test_same_bar_precedence.py`) asserts the
+physically-realisable invariant — the reversal is booked and the close is never
+below the open while a short opens there — across engines rather than forcing this
 edge case to identical labels.
 
 ## Cost Model

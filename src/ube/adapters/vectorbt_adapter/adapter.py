@@ -44,6 +44,8 @@ from ube.adapters.vectorbt_adapter.exits import (
     core_stop_exit_window,
     core_stop_override,
     exit_stop_params,
+    resolve_next_open_close,
+    resolve_synthesized_exit,
     resolve_vol_for_sizing,
     validate_aux,
 )
@@ -73,6 +75,7 @@ from ube.core.execution import (
     shift_signals,
 )
 from ube.core.fx import stablecoin_peg_rate, warn_stablecoin_peg
+from ube.core.instrument import allows_short
 from ube.core.ledger import EventLedger, EventType, FXSeries, LedgerEvent, funding_payments
 from ube.core.result import BacktestResult
 from ube.core.risk.sizing import _entry_fee_rate, size_position
@@ -172,8 +175,10 @@ def _build_size_series(
     exits: tuple[Any, ...] = (),
     aux_data: Mapping[str, Any] | None = None,
     signals: Signals | None = None,
-) -> pd.Series:
-    """Per-bar ``size`` (amount) array: target qty at entry bars, same qty at exit bars.
+    allow_short: bool = False,
+    execution_timing: str = "same_close",
+) -> tuple[pd.Series, dict[tuple[int, int], float]]:
+    """Per-bar ``size`` (amount) array plus the reversal legs vectorbt dropped.
 
     Mirrors the reference iterative sizing loop but uses the core sizer and the running account
     equity before each entry (vectorbt cannot size off equity by itself). The equity tracks the
@@ -188,6 +193,13 @@ def _build_size_series(
     vectorbt's entry-anchored close fill. Re-timing matters for parity: sizing the leg after
     a flip off vectorbt's early native stop instead of the flip close the reference engines
     realise drifts every subsequent quantity.
+
+    Under ``next_open`` a closing/reversal signal fills at the bar open, pre-empting an
+    intra-bar touched stop (:func:`resolve_next_open_close`). When that reversal is one
+    vectorbt refused to open (its stop closed the leg first, so no opposite-side record
+    exists), the running equity must still carry the leg's realised PnL for every later
+    sizing decision. Such legs are sized here and returned as
+    ``{(entry_bar, side): qty}`` so the fold can emit them.
     """
     ts = bar_timestamps_ns(data)
     n = data.n_bars
@@ -195,6 +207,17 @@ def _build_size_series(
     running = float(starting_balance)
     multiplier = vbt_inst.contract_multiplier
     slip = float(cost_model.slippage if cost_model is not None else 0.0)
+    # Native vectorbt entries, so a reversal that vectorbt itself opened is never
+    # double-counted by the synthesis below (only a *dropped* reversal needs a leg).
+    vbt_entries: set[tuple[int, int]] = set()
+    for _, trade in records.iterrows():
+        vbt_entries.add(
+            (
+                bar_index(ts, pd.Timestamp(trade["Entry Timestamp"])),
+                1 if str(trade["Direction"]) == "Long" else -1,
+            )
+        )
+    synthesized: dict[tuple[int, int], float] = {}
     for _, trade in records.iterrows():
         entry_bar = bar_index(ts, pd.Timestamp(trade["Entry Timestamp"]))
         exit_bar = bar_index(ts, pd.Timestamp(trade["Exit Timestamp"]))
@@ -237,6 +260,29 @@ def _build_size_series(
                 )
                 if late_exit is not None:
                     exit_bar, raw_exit, _reason = late_exit
+        # next_open: a closing/reversal signal fills at the open, so reprice the closing
+        # leg to the reference fill (gapped risk reason at the open) and remember the
+        # reversal side for synthesis below.
+        reopen = 0
+        if (
+            execution_timing == "next_open"
+            and signals is not None
+            and 0 <= exit_bar < n
+        ):
+            noclose = resolve_next_open_close(
+                exits,
+                data,
+                signals,
+                side=side,
+                entry_price=slipped_entry,
+                entry_bar=entry_bar,
+                bar=exit_bar,
+                aux_data=aux_data,
+                allow_short=allow_short,
+            )
+            if noclose is not None:
+                _close_reason, close_price, reopen = noclose
+                raw_exit = close_price
         vol = float(vol_arr[entry_bar]) if vol_arr is not None and 0 <= entry_bar < n else None
         qty = _target_quantity(sizing, slipped_entry, running, vol, cost_model, vbt_inst, leverage)
         if qty <= 0.0:
@@ -268,7 +314,41 @@ def _build_size_series(
         # ``trade["PnL"]`` which is the nominal-price vectorbt figure.
         pnl = _net_pnl_per_unit(side, raw_entry, raw_exit, cost_model, multiplier)
         running += pnl * qty
-    return pd.Series(size, index=data.timestamps)
+        # A reversal vectorbt dropped (its own stop closed the leg first) has no record:
+        # size it here and carry its realised PnL into the running equity so every later
+        # entry is sized off the balance the reference engines would hold.
+        if (
+            reopen != 0
+            and 0 <= exit_bar < n
+            and signals is not None
+            and (exit_bar, reopen) not in vbt_entries
+        ):
+            synth_entry = float(slipped_price(raw_exit, reopen, slip))
+            synth_vol = (
+                float(vol_arr[exit_bar]) if vol_arr is not None and 0 <= exit_bar < n else None
+            )
+            synth_qty = _target_quantity(
+                sizing, synth_entry, running, synth_vol, cost_model, vbt_inst, leverage
+            )
+            if synth_qty > 0.0:
+                synth_exit = resolve_synthesized_exit(
+                    exits,
+                    data,
+                    signals,
+                    side=reopen,
+                    entry_price=synth_entry,
+                    entry_bar=exit_bar,
+                    aux_data=aux_data,
+                    allow_short=allow_short,
+                )
+                if synth_exit is not None:
+                    _s_bar, s_raw_exit, _s_reason, _s_reopen = synth_exit
+                    synth_pnl = _net_pnl_per_unit(
+                        reopen, raw_exit, s_raw_exit, cost_model, multiplier
+                    )
+                    running += synth_pnl * synth_qty
+                synthesized[(exit_bar, reopen)] = synth_qty
+    return pd.Series(size, index=data.timestamps), synthesized
 
 
 def _fx_series_grid(
@@ -371,6 +451,7 @@ class VectorbtAdapter(EngineAdapter):
         # §4.5/§6.1: a long-only asset class cannot express a short. Validation raises
         # before any engine work rather than letting the engine silently drop it.
         validate_long_only(signals, config.instrument.asset_class)
+        allow_short = allows_short(config.instrument.asset_class)
         if pending_decision is not None and config.execution_timing == "same_close":
             raise ConfigError(
                 "pending decisions are only valid with next_open or next_close"
@@ -461,8 +542,9 @@ class VectorbtAdapter(EngineAdapter):
             price=fill_price,
         )
         records = pf.trades.records_readable
+        synthesized: dict[tuple[int, int], float] = {}
         if len(records):
-            size_series = _build_size_series(
+            size_series, synthesized = _build_size_series(
                 records,
                 data,
                 sizing,
@@ -475,6 +557,8 @@ class VectorbtAdapter(EngineAdapter):
                 exits=exits,
                 aux_data=aux_data,
                 signals=exec_signals,
+                allow_short=allow_short,
+                execution_timing=config.execution_timing,
             )
             pf = build_portfolio(
                 inputs,
@@ -505,6 +589,8 @@ class VectorbtAdapter(EngineAdapter):
             funding_interval_hours=funding_interval_hours,
             pending_decision=pending_decision,
             pending_execution_bar=pending_execution_bar,
+            allow_short=allow_short,
+            synthesized=synthesized,
         )
 
         # Multi-currency normalization (§4.6): build FXSeries from the synthetic-rates
@@ -548,13 +634,20 @@ class VectorbtAdapter(EngineAdapter):
         funding_interval_hours: float,
         pending_decision: Mapping[str, Any] | None = None,
         pending_execution_bar: int | None = None,
+        allow_short: bool = False,
+        synthesized: Mapping[tuple[int, int], float] | None = None,
     ) -> EventLedger:
         """Fold vectorbt trades into a canonical append-only ledger (§4.6)."""
+        synth_qty: Mapping[tuple[int, int], float] = synthesized or {}
         bar_ts = bar_timestamps_ns(data)
         slip = float(cost_model.slippage if cost_model is not None else 0.0)
 
         sorted_events: list[tuple[int, int, int, LedgerEvent]] = []
         seq = 0
+        # Provisional record-order running total; every POSITION_CHANGE is re-stamped
+        # chronologically after the loop. Declared before ``emit_leg`` so its ``nonlocal``
+        # binding resolves.
+        net: float = 0.0
         # Per-bar order ordinal: ids must be stable when the same bar is replayed in a
         # later paper-trading window, so they cannot use a run-global counter.
         order_seq: dict[int, int] = {}
@@ -580,6 +673,147 @@ class VectorbtAdapter(EngineAdapter):
             sorted_events.append((int(ts), _KIND_RANK[event.event_type], seq, event))
             seq += 1
 
+        def emit_leg(
+            *,
+            side: int,
+            entry_bar: int,
+            entry_price: float,
+            size: float,
+            exit_bar: int | None,
+            exit_price: float | None,
+            exit_reason: str | None,
+            is_open: bool,
+            eval_action: str | None,
+            eval_ts: int | None,
+            exit_signal_ts: int | None,
+        ) -> None:
+            """Append one leg's events (entry eval + fill + optional exit) in order."""
+            nonlocal net
+            if eval_action is not None:
+                ts = int(eval_ts if eval_ts is not None else bar_ts[entry_bar])
+                _add(
+                    LedgerEvent(
+                        EventType.SIGNAL_EVALUATED,
+                        ts,
+                        instrument_id,
+                        action=eval_action,
+                    ),
+                    ts,
+                )
+
+            entry_notional = size * entry_price * multiplier
+            _add(
+                LedgerEvent(
+                    EventType.CASH_MOVEMENT,
+                    int(bar_ts[entry_bar]),
+                    instrument_id,
+                    amount=-side * entry_notional,
+                    currency=settlement,
+                ),
+                int(bar_ts[entry_bar]),
+            )
+            entry_order_id = _order_submitted(int(bar_ts[entry_bar]), side, size)
+            _add(
+                LedgerEvent(
+                    EventType.FILL,
+                    int(bar_ts[entry_bar]),
+                    instrument_id,
+                    order_id=entry_order_id,
+                    side=side,
+                    quantity=size,
+                    price=entry_price,
+                ),
+                int(bar_ts[entry_bar]),
+            )
+            net += side * size
+            _add(
+                LedgerEvent(
+                    EventType.POSITION_CHANGE,
+                    int(bar_ts[entry_bar]),
+                    instrument_id,
+                    position_after=net,
+                ),
+                int(bar_ts[entry_bar]),
+            )
+            if size > 0.0 and cost_model is not None:
+                entry_fee = float(fill_cost(cost_model, notional=entry_notional))
+                if entry_fee != 0.0:
+                    _add(
+                        LedgerEvent(
+                            EventType.COMMISSION,
+                            int(bar_ts[entry_bar]),
+                            instrument_id,
+                            amount=entry_fee,
+                            currency=settlement,
+                        ),
+                        int(bar_ts[entry_bar]),
+                    )
+
+            if is_open or exit_bar is None or exit_price is None or exit_reason is None:
+                return
+            if exit_reason == "signal":
+                exit_action = "long_exit" if side == 1 else "short_exit"
+            else:
+                exit_action = f"exit_{exit_reason}"
+            signal_ts = int(exit_signal_ts if exit_signal_ts is not None else bar_ts[exit_bar])
+            _add(
+                LedgerEvent(
+                    EventType.SIGNAL_EVALUATED,
+                    signal_ts,
+                    instrument_id,
+                    action=exit_action,
+                ),
+                signal_ts,
+            )
+            exit_notional = size * exit_price * multiplier
+            exit_order_id = _order_submitted(int(bar_ts[exit_bar]), -side, size)
+            _add(
+                LedgerEvent(
+                    EventType.CASH_MOVEMENT,
+                    int(bar_ts[exit_bar]),
+                    instrument_id,
+                    amount=side * exit_notional,
+                    currency=settlement,
+                ),
+                int(bar_ts[exit_bar]),
+            )
+            _add(
+                LedgerEvent(
+                    EventType.FILL,
+                    int(bar_ts[exit_bar]),
+                    instrument_id,
+                    order_id=exit_order_id,
+                    side=-side,
+                    quantity=size,
+                    price=exit_price,
+                    exit_reason=exit_reason,
+                ),
+                int(bar_ts[exit_bar]),
+            )
+            if size > 0.0 and cost_model is not None:
+                exit_fee = float(fill_cost(cost_model, notional=exit_notional))
+                if exit_fee != 0.0:
+                    _add(
+                        LedgerEvent(
+                            EventType.COMMISSION,
+                            int(bar_ts[exit_bar]),
+                            instrument_id,
+                            amount=exit_fee,
+                            currency=settlement,
+                        ),
+                        int(bar_ts[exit_bar]),
+                    )
+            net += (-side) * size
+            _add(
+                LedgerEvent(
+                    EventType.POSITION_CHANGE,
+                    int(bar_ts[exit_bar]),
+                    instrument_id,
+                    position_after=net,
+                ),
+                int(bar_ts[exit_bar]),
+            )
+
         # Starting balance booked as a cash inflow at the first bar boundary (§4.6).
         _add(
             LedgerEvent(
@@ -592,9 +826,6 @@ class VectorbtAdapter(EngineAdapter):
             int(bar_ts[0]),
         )
 
-        # Provisional record-order running total; every POSITION_CHANGE is re-stamped
-        # chronologically after the loop, once re-timing has settled each exit bar.
-        net: float = 0.0
         # The bar a *risk* stop closed the previous leg on, in the core's timeline. The
         # reference engines hold that leg until this bar: no entry can take effect before
         # it (only a same-bar signal exit reverses — §4.6). vectorbt, having flattened early
@@ -602,6 +833,16 @@ class VectorbtAdapter(EngineAdapter):
         # legs are dropped below so the ledger stays flat until the next signal, matching
         # nautilus/backtrader.
         prev_risk_exit_bar: int | None = None
+        # Native vectorbt entries, so a reversal vectorbt itself opened is never
+        # double-counted by the synthesis below.
+        vbt_entries: set[tuple[int, int]] = set()
+        for _, _t in records.iterrows():
+            vbt_entries.add(
+                (
+                    bar_index(bar_ts, pd.Timestamp(_t["Entry Timestamp"])),
+                    1 if str(_t["Direction"]) == "Long" else -1,
+                )
+            )
         for _, trade in records.iterrows():
             entry_dt = pd.Timestamp(trade["Entry Timestamp"])
             exit_dt = pd.Timestamp(trade["Exit Timestamp"])
@@ -721,77 +962,34 @@ class VectorbtAdapter(EngineAdapter):
                         eval_action = "long_entry"
                     elif bool(pending_signals.get("short_entry", False)):
                         eval_action = "short_entry"
-            if eval_action is not None:
-                _add(
-                    LedgerEvent(
-                        EventType.SIGNAL_EVALUATED,
-                        int(eval_ts if eval_ts is not None else bar_ts[decision_bar]),
-                        instrument_id,
-                        action=eval_action,
-                    ),
-                    int(eval_ts if eval_ts is not None else bar_ts[decision_bar]),
-                )
-
-            # Entry fill + cash leg + position change.
-            entry_notional = size * entry_price * multiplier
-            _add(
-                LedgerEvent(
-                    EventType.CASH_MOVEMENT,
-                    int(bar_ts[entry_bar]),
-                    instrument_id,
-                    amount=-side * entry_notional,
-                    currency=settlement,
-                ),
-                int(bar_ts[entry_bar]),
-            )
-            entry_order_id = _order_submitted(int(bar_ts[entry_bar]), side, size)
-            _add(
-                LedgerEvent(
-                    EventType.FILL,
-                    int(bar_ts[entry_bar]),
-                    instrument_id,
-                    order_id=entry_order_id,
+            # ``next_open``: a closing/reversal signal fills at the bar open and
+            # pre-empts an intra-bar touched stop, so reprice the close to the open
+            # (gapped risk reason at the open, else ``"signal"``) and remember the
+            # reversal side. This is the same shared rule the nautilus actor applies.
+            reopen = 0
+            if (
+                execution_timing == "next_open"
+                and not is_open
+                and 0 <= exit_bar < data.n_bars
+            ):
+                noclose = resolve_next_open_close(
+                    exits,
+                    data,
+                    exec_signals,
                     side=side,
-                    quantity=size,
-                    price=entry_price,
-                ),
-                int(bar_ts[entry_bar]),
-            )
-            net += side * size
-            _add(
-                LedgerEvent(
-                    EventType.POSITION_CHANGE,
-                    int(bar_ts[entry_bar]),
-                    instrument_id,
-                    position_after=net,
-                ),
-                int(bar_ts[entry_bar]),
-            )
-            # Commission via the core ``fill_cost`` (§8): on slipped notional so the ledger
-            # is fully self-consistent with the price-level slippage model.
-            if size > 0.0 and cost_model is not None:
-                entry_fee = float(fill_cost(cost_model, notional=entry_notional))
-                if entry_fee != 0.0:
-                    _add(
-                        LedgerEvent(
-                            EventType.COMMISSION,
-                            int(bar_ts[entry_bar]),
-                            instrument_id,
-                            amount=entry_fee,
-                            currency=settlement,
-                        ),
-                        int(bar_ts[entry_bar]),
-                    )
+                    entry_price=entry_price,
+                    entry_bar=entry_bar,
+                    bar=exit_bar,
+                    aux_data=aux_data,
+                    allow_short=allow_short,
+                )
+                if noclose is not None:
+                    exit_reason, close_price, reopen = noclose
+                    exit_price = float(slipped_price(close_price, -side, slip))
 
-            # Exit signal-evaluated row (§4.6): mirrors the nautilus actor where every
-            # exit (signal bar or risk bar) is stamped with a per-bar action. Skip for
-            # open records — the final position stays held to the end of the run.
+            exit_signal_ts = None
             if not is_open:
-                if exit_reason == "signal":
-                    exit_action = "long_exit" if side == 1 else "short_exit"
-                else:
-                    exit_action = f"exit_{exit_reason}"
-                signal_ts = (
+                exit_signal_ts = (
                     int(pending_decision["ts"])
                     if (
                         pending_decision is not None
@@ -801,82 +999,91 @@ class VectorbtAdapter(EngineAdapter):
                     )
                     else int(bar_ts[exit_bar])
                 )
-                _add(
-                    LedgerEvent(
-                        EventType.SIGNAL_EVALUATED,
-                        signal_ts,
-                        instrument_id,
-                        action=exit_action,
-                    ),
-                    signal_ts,
-                )
 
-            # Exit ORDER_SUBMITTED (§4.6): mirrors the nautilus actor, which records one
-            # per order placed — entry and close/exit alike.
-            exit_order_id = (
-                _order_submitted(int(bar_ts[exit_bar]), -side, size)
-                if not is_open
+            emit_leg(
+                side=side,
+                entry_bar=entry_bar,
+                entry_price=entry_price,
+                size=size,
+                exit_bar=exit_bar,
+                exit_price=exit_price,
+                exit_reason=exit_reason,
+                is_open=is_open,
+                eval_action=eval_action,
+                eval_ts=eval_ts,
+                exit_signal_ts=exit_signal_ts,
+            )
+
+            # A reversal vectorbt dropped (its own stop closed the leg first, so no
+            # opposite-side record exists) must still be booked: the reference engines
+            # close at the open and open the opposite side there. ``_build_size_series``
+            # already sized it (the running-equity source of truth); emit it here.
+            guard_bar: int | None = (
+                exit_bar
+                if (not is_open and reopen == 0 and exit_reason != "signal")
                 else None
             )
-
-            if not is_open:
-                # Exit fill (with reason) + cash leg + commission + position change.
-                exit_notional = size * exit_price * multiplier
-                _add(
-                    LedgerEvent(
-                        EventType.CASH_MOVEMENT,
-                        int(bar_ts[exit_bar]),
-                        instrument_id,
-                        amount=side * exit_notional,
-                        currency=settlement,
-                    ),
-                    int(bar_ts[exit_bar]),
-                )
-                _add(
-                    LedgerEvent(
-                        EventType.FILL,
-                        int(bar_ts[exit_bar]),
-                        instrument_id,
-                        order_id=exit_order_id,
-                        side=-side,
-                        quantity=size,
-                        price=exit_price,
-                        exit_reason=exit_reason,
-                    ),
-                    int(bar_ts[exit_bar]),
-                )
-                if size > 0.0 and cost_model is not None:
-                    exit_fee = float(fill_cost(cost_model, notional=exit_notional))
-                    if exit_fee != 0.0:
-                        _add(
-                            LedgerEvent(
-                                EventType.COMMISSION,
-                                int(bar_ts[exit_bar]),
-                                instrument_id,
-                                amount=exit_fee,
-                                currency=settlement,
-                            ),
-                            int(bar_ts[exit_bar]),
+            if reopen != 0 and (exit_bar, reopen) not in vbt_entries:
+                synth_size = float(synth_qty.get((exit_bar, reopen), 0.0))
+                if synth_size > 0.0:
+                    synth_entry_price = float(
+                        slipped_price(float(data.open[exit_bar]), reopen, slip)
+                    )
+                    synth_exit = resolve_synthesized_exit(
+                        exits,
+                        data,
+                        exec_signals,
+                        side=reopen,
+                        entry_price=synth_entry_price,
+                        entry_bar=exit_bar,
+                        aux_data=aux_data,
+                        allow_short=allow_short,
+                    )
+                    synth_decision_bar = decision_index(exit_bar, execution_timing)
+                    synth_eval_action = "long_entry" if reopen > 0 else "short_entry"
+                    synth_eval_ts = (
+                        int(bar_ts[synth_decision_bar])
+                        if synth_decision_bar is not None
+                        else None
+                    )
+                    if synth_exit is None:
+                        emit_leg(
+                            side=reopen,
+                            entry_bar=exit_bar,
+                            entry_price=synth_entry_price,
+                            size=synth_size,
+                            exit_bar=None,
+                            exit_price=None,
+                            exit_reason=None,
+                            is_open=True,
+                            eval_action=synth_eval_action,
+                            eval_ts=synth_eval_ts,
+                            exit_signal_ts=None,
                         )
-                net += (-side) * size
-                _add(
-                    LedgerEvent(
-                        EventType.POSITION_CHANGE,
-                        int(bar_ts[exit_bar]),
-                        instrument_id,
-                        position_after=net,
-                    ),
-                    int(bar_ts[exit_bar]),
-                )
+                        guard_bar = None
+                    else:
+                        s_bar, s_raw_exit, s_reason, s_reopen = synth_exit
+                        emit_leg(
+                            side=reopen,
+                            entry_bar=exit_bar,
+                            entry_price=synth_entry_price,
+                            size=synth_size,
+                            exit_bar=s_bar,
+                            exit_price=float(slipped_price(s_raw_exit, -reopen, slip)),
+                            exit_reason=s_reason,
+                            is_open=False,
+                            eval_action=synth_eval_action,
+                            eval_ts=synth_eval_ts,
+                            exit_signal_ts=int(bar_ts[s_bar]),
+                        )
+                        guard_bar = (
+                            s_bar if (s_reopen == 0 and s_reason != "signal") else None
+                        )
 
-            # Arm the re-entry guard only for a real, risk-terminated close; a signal exit
-            # (or an open/carried leg) leaves the next bar free to enter. The bound is the
-            # *core* exit bar (``exit_bar`` after re-timing), not vectorbt's earlier native
-            # stop: the reference engine held the leg right up to this bar, so every record
-            # vectorbt opened before it is phantom (see the ``<=`` check above).
-            prev_risk_exit_bar = (
-                exit_bar if (not is_open and exit_reason != "signal") else None
-            )
+            # Arm the re-entry guard only for a real, risk-terminated close that is NOT a
+            # reversal: a signal exit or a same-bar reversal leaves the next bar free to
+            # enter (the incoming leg begins on the flip bar), matching the reference.
+            prev_risk_exit_bar = guard_bar
 
         # Re-stamp ``position_after`` on the timeline, not in record order. Core re-timing
         # can move a leg's exit past a *later* record's entry (``core_stop_exit_window``),

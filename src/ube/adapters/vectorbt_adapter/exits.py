@@ -34,11 +34,13 @@ from ube.core.risk.exits import (
     StopLoss,
     TakeProfit,
     TimeExit,
+    TouchedLevel,
     TrailingStop,
     exit_atr_config,
     exit_level,
     exit_triggered,
     first_reached_exit,
+    open_precedence_exit,
     time_exit_mask_for_entries,
 )
 from ube.core.signals import Signals
@@ -53,6 +55,10 @@ __all__ = [
     "classify_exit_reason",
     "core_stop_override",
     "core_stop_exit_window",
+    "signal_closes_and_reopens",
+    "touched_levels_at",
+    "resolve_next_open_close",
+    "resolve_synthesized_exit",
 ]
 
 
@@ -430,4 +436,188 @@ def core_stop_exit_window(
             return bar, float(level), reason
         if signals is not None and _signal_exit_fires_at(signals, side, bar):
             return bar, float(data.close[bar]), "signal"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# ``next_open`` open precedence: signal-vs-touched resolution + reversal legs
+# ---------------------------------------------------------------------------
+
+
+def signal_closes_and_reopens(
+    exec_signals: Signals, side: int, bar: int, allow_short: bool
+) -> tuple[bool, int]:
+    """What the **shifted** exec-signals row on ``bar`` does to a ``side`` position.
+
+    Port of the nautilus actor's ``_signal_closes_and_reopens`` so the open-precedence
+    decision cannot drift from the signal handling it pre-empts: a long closes on
+    ``long_exit`` or the flip's ``short_entry`` (reopening short when the asset class
+    allows it); a short closes on ``short_exit`` or ``long_entry`` (reopening long).
+    Returns ``(closes, reopen_side)``.
+    """
+    le = bool(exec_signals.long_entry[bar])
+    lx = bool(exec_signals.long_exit[bar])
+    se = bool(exec_signals.short_entry[bar])
+    sx = bool(exec_signals.short_exit[bar])
+    if side > 0 and (lx or se):
+        return True, (-1 if (se and allow_short) else 0)
+    if side < 0 and (sx or le):
+        return True, (1 if le else 0)
+    return False, 0
+
+
+def touched_levels_at(
+    exits: tuple[Any, ...],
+    data: MarketData,
+    *,
+    side: int,
+    entry_price: float,
+    entry_bar: int,
+    bar: int,
+    aux_data: Mapping[str, Any] | None,
+) -> list[TouchedLevel]:
+    """The level-form exits ``(reason, level, target)`` that touch on ``bar`` (§8).
+
+    Only price-level ``trigger="touched"`` exits are eligible for open precedence: a
+    ``TimeExit`` or a ``trigger="close"`` exit fills at the bar close, which comes after
+    the open, so it can never be "crossed" by the open. ``target`` distinguishes a
+    take-profit (fires when the open is on the profit side) from a stop.
+    """
+    out: list[TouchedLevel] = []
+    for exit in exits:
+        if isinstance(exit, TimeExit) or getattr(exit, "trigger", None) == "close":
+            continue
+        series = (
+            atr_series_for_exit(exit, aux_data, data)
+            if exit_atr_config(exit) is not None
+            else None
+        )
+        if not bool(
+            exit_triggered(
+                exit,
+                market_data=data,
+                side=side,
+                entry_price=entry_price,
+                entry_bar=entry_bar,
+                atr_series=series,
+            )[bar]
+        ):
+            continue
+        reason = _exit_reason_name(exit)
+        if reason is None:
+            continue
+        level = float(
+            exit_level(
+                exit,
+                market_data=data,
+                side=side,
+                entry_price=entry_price,
+                entry_bar=entry_bar,
+                atr_series=series,
+            )[bar]
+        )
+        out.append(TouchedLevel(reason, level, reason == "take_profit"))
+    return out
+
+
+def resolve_next_open_close(
+    exits: tuple[Any, ...],
+    data: MarketData,
+    exec_signals: Signals,
+    *,
+    side: int,
+    entry_price: float,
+    entry_bar: int,
+    bar: int,
+    aux_data: Mapping[str, Any] | None,
+    allow_short: bool,
+) -> tuple[str, float, int] | None:
+    """Resolve a ``next_open`` close at ``bar`` under the shared open-precedence rule.
+
+    Returns ``(reason, price, reopen_side)`` when a closing/reversal signal executes on
+    ``bar`` — price is always the bar's **open**, labelled with the gapped risk reason
+    when the open is already through a touched level (worse than the level, as a resting
+    stop experiences on a gap) else ``"signal"``. Returns ``None`` when no signal closes
+    the position, so the caller keeps its intra-bar (level) accounting.
+    """
+    closes, reopen = signal_closes_and_reopens(exec_signals, side, bar, allow_short)
+    if not closes:
+        return None
+    touched = touched_levels_at(
+        exits,
+        data,
+        side=side,
+        entry_price=entry_price,
+        entry_bar=entry_bar,
+        bar=bar,
+        aux_data=aux_data,
+    )
+    resolved = open_precedence_exit(
+        side=side,
+        open_price=float(data.open[bar]),
+        touched=touched,
+        signal_closes=True,
+    )
+    if resolved is None:  # signal_closes=True guarantees a result; guard for mypy.
+        return None
+    reason, price = resolved
+    return reason, float(price), reopen
+
+
+def resolve_synthesized_exit(
+    exits: tuple[Any, ...],
+    data: MarketData,
+    exec_signals: Signals,
+    *,
+    side: int,
+    entry_price: float,
+    entry_bar: int,
+    aux_data: Mapping[str, Any] | None,
+    allow_short: bool,
+) -> tuple[int, float, str, int] | None:
+    """Exit of a reversal leg vectorbt dropped, scanning forward from ``entry_bar``.
+
+    The leg enters at the open of ``entry_bar`` (the bar vectorbt refused to reverse on)
+    and is held by the reference engines until the first closing signal or first touched
+    risk exit on a later bar — whichever comes first, starting at ``entry_bar+1`` (an
+    entry cannot exit before the next bar, matching :func:`core_stop_override`). On a
+    closing-signal bar the shared open-precedence rule prices the fill at the open
+    (gapped risk reason, else ``"signal"``); on a level-only bar the winning level is
+    booked (same :func:`first_reached_exit` pick as :func:`core_stop_override`).
+
+    Returns ``(bar, price, reason, reopen_side)`` or ``None`` when the leg is still held
+    at the end of the run.
+    """
+    n = data.n_bars
+    if not (0 <= entry_bar < n):
+        return None
+    for bar in range(entry_bar + 1, n):
+        closes, reopen = signal_closes_and_reopens(exec_signals, side, bar, allow_short)
+        if closes:
+            touched = touched_levels_at(
+                exits,
+                data,
+                side=side,
+                entry_price=entry_price,
+                entry_bar=entry_bar,
+                bar=bar,
+                aux_data=aux_data,
+            )
+            resolved = open_precedence_exit(
+                side=side,
+                open_price=float(data.open[bar]),
+                touched=touched,
+                signal_closes=True,
+            )
+            if resolved is None:  # signal_closes=True guarantees a result; mypy guard.
+                continue
+            reason, price = resolved
+            return bar, float(price), reason, reopen
+        fired = _exits_fired_at(exits, data, side, entry_price, entry_bar, bar, aux_data)
+        if fired:
+            pick = first_reached_exit(
+                [lvl for _, lvl in fired], open_price=float(data.open[bar])
+            )
+            reason, level = fired[0 if pick is None else pick]
+            return bar, float(level), reason, 0
     return None

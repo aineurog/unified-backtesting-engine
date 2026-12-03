@@ -36,6 +36,10 @@ from ube.adapters.vectorbt_adapter.exits import (
     classify_exit_reason,
     core_stop_exit_window,
     exit_stop_params,
+    resolve_next_open_close,
+    resolve_synthesized_exit,
+    signal_closes_and_reopens,
+    touched_levels_at,
     validate_aux,
 )
 from ube.adapters.vectorbt_adapter.instrument_map import build_instrument
@@ -45,7 +49,7 @@ from ube.adapters.vectorbt_adapter.overrides import (
     parse_synthetic_rates,
     validate_overrides,
 )
-from ube.core.config import BacktestConfig
+from ube.core.config import BacktestConfig, SignalConfig
 from ube.core.cost import CostModel, resolve_cost_model
 from ube.core.data import MarketData
 from ube.core.errors import (
@@ -545,6 +549,122 @@ def test_core_stop_exit_window_earliest_bar_wins_and_risk_owns_its_bar():
         signals=shared,
     )
     assert got == (5, 98.0, "stop_loss")
+
+
+def _sig(le, lx, se, sx):
+    return Signals(
+        long_entry=np.array(le, dtype=bool),
+        long_exit=np.array(lx, dtype=bool),
+        short_entry=np.array(se, dtype=bool),
+        short_exit=np.array(sx, dtype=bool),
+    )
+
+
+def _open_precedence_md(bar2_open: float = 100.0) -> MarketData:
+    return _reversal_md(
+        [
+            (100.0, 100.0, 100.0, 100.0),
+            (100.0, 100.5, 99.5, 100.0),
+            (bar2_open, 106.0, 94.0, 100.0),
+            (100.0, 103.0, 99.0, 102.5),
+        ]
+    )
+
+
+def test_signal_closes_and_reopens_reads_the_shifted_exec_row():
+    flip = _sig([0, 0, 0], [0, 1, 0], [0, 1, 0], [0, 0, 0])
+    assert signal_closes_and_reopens(flip, 1, 1, allow_short=True) == (True, -1)
+    # A long-only asset class cannot reopen on the short leg of the flip.
+    assert signal_closes_and_reopens(flip, 1, 1, allow_short=False) == (True, 0)
+    long_exit_only = _sig([0, 0, 0], [0, 1, 0], [0, 0, 0], [0, 0, 0])
+    assert signal_closes_and_reopens(long_exit_only, 1, 1, allow_short=True) == (True, 0)
+    short_flip = _sig([0, 1, 0], [0, 0, 0], [0, 0, 0], [0, 1, 0])
+    assert signal_closes_and_reopens(short_flip, -1, 1, allow_short=True) == (True, 1)
+    quiet = _sig([0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0])
+    assert signal_closes_and_reopens(quiet, 1, 1, allow_short=True) == (False, 0)
+
+
+def test_touched_levels_at_returns_level_form_exits_only():
+    md = _open_precedence_md()
+    exits = (StopLoss(percent=0.05), TakeProfit(percent=0.05), TimeExit(bars=1))
+    touched = touched_levels_at(
+        exits, md, side=1, entry_price=100.0, entry_bar=1, bar=2, aux_data=None
+    )
+    by_reason = {t.reason: t for t in touched}
+    # TimeExit has no price level and is never eligible for open precedence.
+    assert set(by_reason) == {"stop_loss", "take_profit"}
+    assert by_reason["stop_loss"].level == pytest.approx(95.0)
+    assert by_reason["stop_loss"].target is False
+    assert by_reason["take_profit"].level == pytest.approx(105.0)
+    assert by_reason["take_profit"].target is True
+
+
+def test_resolve_next_open_close_signal_preempts_unless_gapped():
+    flip = _sig([0, 0, 0], [0, 0, 1], [0, 0, 1], [0, 0, 0])
+    # Non-gap: open (100) is above the 98 stop → the signal fills at the open.
+    no_gap = resolve_next_open_close(
+        (StopLoss(percent=0.02),), _open_precedence_md(),
+        flip, side=1, entry_price=100.0, entry_bar=1, bar=2,
+        aux_data=None, allow_short=True,
+    )
+    assert no_gap is not None
+    assert no_gap[0] == "signal" and no_gap[1] == pytest.approx(100.0) and no_gap[2] == -1
+    # Gap: open (97) is through the stop → the level fires at the open, still reopening.
+    gap = resolve_next_open_close(
+        (StopLoss(percent=0.02),), _open_precedence_md(bar2_open=97.0),
+        flip, side=1, entry_price=100.0, entry_bar=1, bar=2,
+        aux_data=None, allow_short=True,
+    )
+    assert gap is not None
+    assert gap[0] == "stop_loss" and gap[1] == pytest.approx(97.0) and gap[2] == -1
+    # No closing signal → no open-precedence event (the caller keeps the level fill).
+    quiet = _sig([0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0])
+    assert (
+        resolve_next_open_close(
+            (StopLoss(percent=0.02),), _open_precedence_md(),
+            quiet, side=1, entry_price=100.0, entry_bar=1, bar=2,
+            aux_data=None, allow_short=True,
+        )
+        is None
+    )
+
+
+def test_resolve_synthesized_exit_finds_level_signal_and_open():
+    quiet = _sig([0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0])
+    # A synthesized short from bar2 @100: the bar3 high (103) reaches the 2% stop (102).
+    level = resolve_synthesized_exit(
+        (StopLoss(percent=0.02),), _open_precedence_md(), quiet,
+        side=-1, entry_price=100.0, entry_bar=2, aux_data=None, allow_short=True,
+    )
+    assert level is not None
+    assert level[0] == 3 and level[2] == "stop_loss" and level[1] == pytest.approx(102.0)
+    assert level[3] == 0
+    # A long_entry on bar3 flips the short at the open instead of stopping it.
+    flip = _sig([0, 0, 0, 1], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0])
+    flipped = resolve_synthesized_exit(
+        (StopLoss(percent=0.02),), _open_precedence_md(), flip,
+        side=-1, entry_price=100.0, entry_bar=2, aux_data=None, allow_short=True,
+    )
+    assert flipped is not None
+    assert flipped[0] == 3 and flipped[2] == "signal" and flipped[1] == pytest.approx(100.0)
+    assert flipped[3] == 1
+    # Nothing fires and no signal reverses it → still open at the end of the window.
+    md = _reversal_md(
+        [
+            (100.0, 100.0, 100.0, 100.0),
+            (100.0, 100.5, 99.5, 100.0),
+            (100.0, 100.5, 99.5, 100.0),
+            (100.0, 100.5, 99.5, 100.0),
+        ]
+    )
+    quiet4 = _sig([0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0])
+    assert (
+        resolve_synthesized_exit(
+            (StopLoss(percent=0.02),), md, quiet4,
+            side=-1, entry_price=100.0, entry_bar=2, aux_data=None, allow_short=True,
+        )
+        is None
+    )
 
 
 def test_atr_from_aux_has_no_lookahead_shift():
@@ -1405,3 +1525,166 @@ def test_vectorbt_early_stop_before_the_flip_retimes_the_close_and_sizes_the_sho
     )
     assert float(fills[2].quantity) > untouched
 
+
+
+# ---------------------------------------------------------------------------
+# next_open open-precedence: the reversal vectorbt's stop used to drop
+# ---------------------------------------------------------------------------
+
+_NOGAP_ROWS = [
+    (100.0, 100.0, 100.0, 100.0),
+    (100.0, 100.5, 99.5, 100.0),  # long entry exec (decision bar 0)
+    (100.0, 100.5, 99.5, 100.0),  # reversal decision
+    (100.0, 100.5, 97.0, 99.5),   # exec: open above the 98 stop, wicks through
+    (99.5, 99.5, 99.0, 99.5),
+    (99.5, 99.5, 99.0, 99.5),
+]
+_GAP_ROWS = [
+    (100.0, 100.0, 100.0, 100.0),
+    (100.0, 100.5, 99.5, 100.0),
+    (100.0, 100.5, 99.5, 100.0),
+    (97.0, 100.5, 96.0, 99.0),    # exec: open gaps through the 98 stop
+    (99.0, 99.0, 98.5, 99.0),
+    (99.0, 99.0, 98.5, 99.0),
+]
+_ADJ_ROWS = [
+    (100.0, 100.0, 100.0, 100.0),
+    (100.0, 100.5, 99.5, 100.0),  # long entry; flip decided on this bar
+    (100.0, 100.5, 97.0, 99.5),   # reversal exec bar (adjacent)
+    (99.5, 99.5, 99.0, 99.5),
+    (99.5, 99.5, 99.0, 99.5),
+    (99.5, 99.5, 99.0, 99.5),
+]
+
+
+def _reversal_md(rows):
+    return MarketData.from_records(
+        [
+            {"open": o, "high": h, "low": lo, "close": c, "volume": 1000.0,
+             "timestamp": f"2024-01-01T{i:02d}:00:00Z"}
+            for i, (o, h, lo, c) in enumerate(rows)
+        ]
+    )
+
+
+def _run_reversal(rows, targets, timing="next_open", tmp_path=None):
+    md = _reversal_md(rows)
+    config = BacktestConfig(
+        instrument=PRESETS["crypto_perp"].instrument,
+        engine="vectorbt",
+        signal=SignalConfig(on_opposite_signal="reverse"),
+        risk=RiskConfig(exit=(StopLoss(percent=0.02),)),
+        engine_overrides={"starting_balance": 100_000.0},
+        execution_timing=timing,
+    )
+    log = (tmp_path / "vbt.db") if tmp_path is not None else None
+    return md, ube.run(md, from_target(np.array(targets)), config, log_path=log)
+
+
+def _fills_by_bar(md, result):
+    ts_to_idx = {int(ts): i for i, ts in enumerate(md.timestamps.as_unit("ns").asi8)}
+    out: dict[int, list] = {}
+    for e in _fills(result):
+        out.setdefault(ts_to_idx[int(e.timestamp)], []).append(e)
+    return out
+
+
+def test_vectorbt_next_open_no_gap_reversal_closes_and_reopens_at_open():
+    md, result = _run_reversal(_NOGAP_ROWS, [1, 1, -1, -1, -1, 0])
+    at3 = _fills_by_bar(md, result)[3]
+    # The open pre-empts the touched stop: long leaves at the open (signal) and the
+    # reversal short opens there too — no phantom stop fill at the 98 level.
+    assert [(e.side, e.exit_reason) for e in at3] == [(-1, "signal"), (-1, None)]
+    assert all(e.price == pytest.approx(100.0, abs=0.5) for e in at3)
+    assert not any(e.exit_reason == "stop_loss" for e in _fills(result))
+
+
+def test_vectorbt_next_open_gap_reversal_exits_at_the_gapped_open():
+    md, result = _run_reversal(_GAP_ROWS, [1, 1, -1, -1, -1, 0])
+    at3 = _fills_by_bar(md, result)[3]
+    # Open 97 gapped through the 98 stop: the long books a stop_loss at the *open*
+    # (worse than the level), and the reversal short opens at 97.
+    assert [(e.side, e.exit_reason) for e in at3] == [(-1, "stop_loss"), (-1, None)]
+    assert at3[0].price == pytest.approx(97.0, abs=0.5)
+    assert at3[1].price == pytest.approx(97.0, abs=0.5)
+
+
+def test_vectorbt_next_open_adjacent_reversal_preempts_a_just_submitted_stop():
+    md, result = _run_reversal(_ADJ_ROWS, [1, -1, -1, -1, 0, 0])
+    at2 = _fills_by_bar(md, result)[2]
+    # Entry and reversal execution bars are adjacent; the stop is still pre-empted.
+    assert [(e.side, e.exit_reason) for e in at2] == [(-1, "signal"), (-1, None)]
+    assert all(e.price == pytest.approx(100.0, abs=0.5) for e in at2)
+    assert not any(e.exit_reason == "stop_loss" for e in _fills(result))
+
+
+def test_vectorbt_next_open_plain_stop_without_a_signal_still_books_the_level():
+    # No closing signal on the touched bar: the open-precedence repricing must not fire,
+    # so the intra-bar stop keeps its level fill (no regression to the non-flip path).
+    rows = [
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.5, 99.5, 100.0),
+        (100.0, 100.5, 97.0, 99.5),
+        (99.5, 99.5, 97.0, 99.5),
+        (99.5, 99.5, 97.0, 99.5),
+        (99.5, 99.5, 97.0, 99.5),
+    ]
+    _md, result = _run_reversal(rows, [1, 1, 1, 1, 1, 1])
+    assert len(result.trades) == 1
+    assert result.trades[0].exit_reason == "stop_loss"
+    assert float(result.trades[0].exit_price) == pytest.approx(98.0, abs=0.5)
+
+
+def test_vectorbt_next_open_reversal_sizes_the_handback_entry_on_synth_equity():
+    # Long entry bar1; reversal exec bar2 (stop touched) → long closes at the open and a
+    # synthesized short opens; the short stops at 102 on bar3; a later long opens bar5.
+    # That long must be sized off equity that realises both the long and the synth short.
+    rows = [
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.5, 99.5, 100.0),
+        (100.0, 100.5, 97.0, 99.5),
+        (100.5, 103.0, 100.0, 102.5),
+        (102.5, 102.5, 102.0, 102.5),
+        (102.5, 102.5, 102.0, 102.5),
+        (102.5, 102.5, 102.0, 102.5),
+    ]
+    md, result = _run_reversal(rows, [1, -1, -1, -1, 1, 1, 1])
+    by_bar = _fills_by_bar(md, result)
+    long_entry = by_bar[1][0]
+    short_entry = by_bar[2][1]        # the synthesized reversal
+    short_exit = by_bar[3][0]
+    handback = by_bar[5][0]
+    assert (short_entry.side, short_entry.exit_reason) == (-1, None)
+    assert short_exit.exit_reason == "stop_loss"
+    assert short_exit.price == pytest.approx(102.0, abs=0.5)
+    assert handback.side == 1 and handback.exit_reason is None
+
+    cost_model = resolve_cost_model(PRESETS["crypto_perp"].instrument)
+    config = BacktestConfig(instrument=PRESETS["crypto_perp"].instrument)
+    vbt_inst = build_instrument(PRESETS["crypto_perp"].instrument, config.engine_overrides)
+    mult = vbt_inst.contract_multiplier
+    pnl_long = _net_pnl_per_unit(1, 100.0, 100.0, cost_model, mult)
+    pnl_short = _net_pnl_per_unit(-1, 100.0, 102.0, cost_model, mult)
+    running = (
+        100_000.0
+        + pnl_long * float(long_entry.quantity)
+        + pnl_short * float(short_entry.quantity)
+    )
+    expected = _target_quantity(
+        config.risk.sizing, float(handback.price), running, None, cost_model, vbt_inst, 1.0
+    )
+    assert float(handback.quantity) == pytest.approx(expected)
+    untouched = _target_quantity(
+        config.risk.sizing, float(handback.price), 100_000.0, None, cost_model, vbt_inst, 1.0
+    )
+    assert float(handback.quantity) < untouched
+
+
+def test_vectorbt_next_close_flip_stays_conservative():
+    # The open-precedence fix is gated to next_open: under next_close vectorbt keeps its
+    # stop-first model (long exits at the 98 level, the reversal is dropped).
+    _md, result = _run_reversal(_NOGAP_ROWS, [1, 1, -1, -1, -1, 0], timing="next_close")
+    assert len(result.trades) == 1
+    assert result.trades[0].exit_reason == "stop_loss"
+    assert float(result.trades[0].exit_price) == pytest.approx(98.0, abs=0.5)
+    assert [e.side for e in _fills(result)] == [1, -1]

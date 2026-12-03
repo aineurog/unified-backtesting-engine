@@ -10,10 +10,9 @@ shared rule (:func:`ube.core.risk.exits.open_precedence_exit`) makes the open wi
 
 This suite asserts the *invariant* rather than a cross-engine equality: a touched stop fills
 at the open price only when the open gapped through it, so an engine that opens a short at
-the open cannot also report the long leaving at a level below that open. vectorbt keeps its
-own conservative stop-first model (it drops the same-bar reversal entirely), which this
-invariant tolerates by construction: with no opening fill on the bar there is nothing
-impossible to catch.
+the open cannot also report the long leaving at a level below that open. It also asserts the
+reversal leg is actually booked: vectorbt's fold synthesises the leg its native stop used to
+drop, so it must now open the short on the execution bar just like backtrader and nautilus.
 """
 
 from __future__ import annotations
@@ -122,14 +121,22 @@ def _assert_no_impossible_hybrid(
     )
 
 
+def _assert_reversal_booked(md: MarketData, result, *, exec_bar: int) -> None:
+    """Every engine — vectorbt included — must book the reversal leg on the exec bar."""
+    fills = _fills_by_bar(md, result).get(exec_bar, [])
+    assert any(
+        side == -1 and reason is None for side, _px, reason in fills
+    ), f"reversal leg dropped on bar {exec_bar}: {fills}"
+
+
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
 def test_no_gap_reversal_is_physically_valid(engine: str, tmp_path) -> None:
     # Open 100 is above the 98 stop; the bar merely wicks to 97. The signal at the open
     # must pre-empt the intra-bar stop — the long leaves at ~100, no level fill below it.
     md = _scenario(exec_open=100.0, exec_low=97.0, exec_close=99.5)
-    _assert_no_impossible_hybrid(
-        md, _run(tmp_path, engine, md, np.array([1, 1, -1, -1, -1, 0])), open_price=100.0
-    )
+    result = _run(tmp_path, engine, md, np.array([1, 1, -1, -1, -1, 0]))
+    _assert_no_impossible_hybrid(md, result, open_price=100.0)
+    _assert_reversal_booked(md, result, exec_bar=_EXEC_BAR)
 
 
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
@@ -137,9 +144,9 @@ def test_gap_reversal_is_physically_valid(engine: str, tmp_path) -> None:
     # Open 97 gapped through the 98 stop; the stop fires at the open. A valid engine never
     # fills the long at the (better) 98 level on the same bar it reverses at the open.
     md = _scenario(exec_open=97.0, exec_low=96.0, exec_close=99.0)
-    _assert_no_impossible_hybrid(
-        md, _run(tmp_path, engine, md, np.array([1, 1, -1, -1, -1, 0])), open_price=97.0
-    )
+    result = _run(tmp_path, engine, md, np.array([1, 1, -1, -1, -1, 0]))
+    _assert_no_impossible_hybrid(md, result, open_price=97.0)
+    _assert_reversal_booked(md, result, exec_bar=_EXEC_BAR)
 
 
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
@@ -152,3 +159,4 @@ def test_adjacent_reversal_is_physically_valid(engine: str, tmp_path) -> None:
         tmp_path, engine, md, np.array([1, -1, -1, -1, 0, 0]), tag="adj"
     )
     _assert_no_impossible_hybrid(md, result, open_price=100.0, exec_bar=2)
+    _assert_reversal_booked(md, result, exec_bar=2)

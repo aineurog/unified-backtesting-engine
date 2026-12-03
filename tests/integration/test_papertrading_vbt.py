@@ -748,3 +748,59 @@ def test_trailing_stop_activation_holds_static_stop() -> None:
     # 95.5 low with the static 95 stop and exits on bar 4 at 106 * 0.95 = 100.7.
     assert (bar_of[int(plain.timestamp)], plain.price) == (2, pytest.approx(97.85))
     assert (bar_of[int(activated.timestamp)], activated.price) == (4, pytest.approx(100.7))
+
+
+def test_next_open_reversal_collision_is_idempotent_across_windows() -> None:
+    # A flip executing on a bar whose range also touches the long's stop: the adapter now
+    # books the open fill and synthesises the reversal leg. Replaying the flip across
+    # split windows must reproduce the single full-window ledger exactly (stable order
+    # ids, no double-booked leg), and the reversal must be present, not dropped.
+    rows = [
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.5, 99.5, 100.0),   # long entry exec
+        (100.0, 100.5, 99.5, 100.0),   # flip decision
+        (100.0, 100.5, 97.0, 99.5),    # flip exec: wicks through the 98 stop
+        (99.5, 99.5, 99.0, 99.5),
+        (99.5, 99.5, 99.0, 99.5),
+        (99.5, 99.5, 99.0, 99.5),      # flat decision
+        (99.5, 99.5, 99.0, 99.5),      # short exit exec
+    ]
+    md = MarketData.from_records(
+        [
+            {"open": o, "high": h, "low": lo, "close": c, "volume": 1000.0,
+             "timestamp": f"2024-01-01T{i:02d}:00:00Z"}
+            for i, (o, h, lo, c) in enumerate(rows)
+        ]
+    )
+    signals = from_target(np.array([1, 1, -1, -1, -1, -1, 0, 0]))
+    cfg = _config()
+
+    def _run_shape(bounds: list[tuple[int, int]]) -> VbtPaperState:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "s.db")
+            init(cfg, run_id="x", db_path=db)
+            state: VbtPaperState | None = None
+            for a, b in bounds:
+                state, _ = run(
+                    "x",
+                    _slice_md(md, slice(a, b)),
+                    _slice_sig(signals, slice(a, b)),
+                    cfg,
+                    db_path=db,
+                )
+        assert state is not None
+        return state
+
+    full = _run_shape([(0, 8)])
+    split = _run_shape([(0, 4), (2, 8)])
+    assert _summary(split, cfg) == _summary(full, cfg)
+    sides = [
+        t.side
+        for t in trades(
+            full.ledger, instruments={cfg.base.instrument.symbol: cfg.base.instrument}
+        )
+    ]
+    assert sides == [1, -1]  # long and the reversal both booked
