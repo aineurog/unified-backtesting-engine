@@ -916,22 +916,13 @@ def test_nautilus_reference_trailing_stop_mirror():
 
     # Entry splits: all-in sizing on 100000 at ~65000 -> 1.537 BTC in two fills (the
     # fee-aware all_in size is floored to the lot grid, §7.1); the trailing stop is
-    # armed at the running peak * 0.999 and fires on the last (drop) bar — the
-    # reference journals its exit on this same 23:00 bar.
-    import nautilus_trader
-    from packaging.version import parse as parse_version
-
-    is_nautilus_1_23_plus = parse_version(nautilus_trader.__version__) >= parse_version("1.230.0")
-    if is_nautilus_1_23_plus:
-        exit_p1, exit_p2 = 65456.0, 65455.9
-        exit_price = 65455.9
-        net_pnl = 489.9125
-        final_equity = 100489.9125
-    else:
-        exit_p1, exit_p2 = 65600.4, 65600.3
-        exit_price = 65600.4
-        net_pnl = 711.9974
-        final_equity = 100711.9974
+    # armed at the running peak * 0.999 (~65600.4) and fires on the last (drop) bar.
+    # That 23:00 bar **gaps down** through the stop (open 65455.97 < trigger), so a real
+    # resting stop fills at the open, not the trigger — the adapter prices the gap at the
+    # open (``touched_fill_price``), identical across Nautilus versions and engines.
+    exit_price = 65455.974
+    net_pnl = 490.13
+    final_equity = 100490.13
 
     fills = _fills(result)
     assert len(fills) == 4
@@ -941,8 +932,8 @@ def test_nautilus_reference_trailing_stop_mirror():
     assert [(e.side, round(e.quantity, 3), e.price, e.exit_reason) for e in fills] == [
         (1, 0.25, pytest.approx(65000.0, abs=1e-1), None),
         (1, 1.287, pytest.approx(65000.0, abs=1e-1), None),
-        (-1, 0.25, pytest.approx(exit_p1, abs=1e-1), "trailing_stop"),
-        (-1, 1.287, pytest.approx(exit_p2, abs=1e-1), "trailing_stop"),
+        (-1, 0.25, pytest.approx(exit_price, abs=1e-1), "trailing_stop"),
+        (-1, 1.287, pytest.approx(exit_price, abs=1e-1), "trailing_stop"),
     ]
     (trade,) = result.trades
     assert trade.exit_reason == "trailing_stop"

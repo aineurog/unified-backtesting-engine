@@ -31,6 +31,8 @@ from ube.core.risk import (
     exit_triggered,
     first_reached_exit,
     is_triggered,
+    level_crossed_at_open,
+    level_in_force_at_open,
     open_precedence_exit,
     risk_reward_initial_risk_distance,
     risk_reward_take_profit_level,
@@ -40,6 +42,7 @@ from ube.core.risk import (
     take_profit_level,
     time_exit_mask,
     time_exit_mask_for_entries,
+    touched_fill_price,
     trailing_stop_level,
 )
 
@@ -913,6 +916,114 @@ def test_open_precedence_gap_beats_the_signal():
 def test_open_precedence_rejects_a_non_positive_open():
     with pytest.raises(ConfigError):
         open_precedence_exit(side=1, open_price=0.0, touched=[], signal_closes=True)
+
+
+# ---------------------------------------------------------------------------
+# realistic touched-level pricing: gap through the level fills at the open (§8).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("side", "target", "open_price", "level", "crossed"),
+    [
+        (1, False, 95.0, 98.0, True),    # long stop gapped down
+        (1, False, 99.0, 98.0, False),   # long stop not reached at the open
+        (1, True, 104.0, 102.0, True),   # long target gapped up
+        (1, True, 101.0, 102.0, False),  # long target not reached
+        (-1, False, 105.0, 102.0, True),  # short stop gapped up
+        (-1, False, 101.0, 102.0, False),
+        (-1, True, 97.0, 99.0, True),    # short target gapped down
+        (-1, True, 100.0, 99.0, False),
+        (1, False, 98.0, 98.0, True),    # exactly at the level counts as crossed
+    ],
+)
+def test_level_crossed_at_open(side, target, open_price, level, crossed):
+    assert (
+        level_crossed_at_open(
+            side=side, open_price=open_price, level=level, target=target
+        )
+        is crossed
+    )
+
+
+def test_level_crossed_at_open_ignores_a_dead_level():
+    assert not level_crossed_at_open(
+        side=1, open_price=100.0, level=float("nan"), target=False
+    )
+    assert not level_crossed_at_open(side=1, open_price=100.0, level=0.0, target=False)
+
+
+@pytest.mark.parametrize(
+    ("side", "target", "open_price", "level", "expected"),
+    [
+        (1, False, 95.0, 98.0, 95.0),   # gap down: stop fills at the open (worse)
+        (1, False, 99.5, 98.0, 98.0),   # no gap: fills at the level
+        (1, True, 104.0, 102.0, 104.0),  # gap up: target fills at the open (better)
+        (1, True, 100.5, 102.0, 102.0),  # no gap: fills at the level
+        (-1, False, 105.0, 102.0, 105.0),
+        (-1, True, 97.0, 99.0, 97.0),
+    ],
+)
+def test_touched_fill_price(side, target, open_price, level, expected):
+    assert (
+        touched_fill_price(
+            side=side, open_price=open_price, level=level, target=target
+        )
+        == expected
+    )
+
+
+def test_level_in_force_at_open():
+    levels = np.array([np.nan, np.nan, 100.0, 101.0, 102.0])
+    # The position's first (entry) bar: nothing was resting at the open yet.
+    assert level_in_force_at_open(levels, bar=2, entry_bar=2) is None
+    # A later bar: the level in force at the open is the *prior* bar's level.
+    assert level_in_force_at_open(levels, bar=3, entry_bar=2) == 100.0
+    assert level_in_force_at_open(levels, bar=4, entry_bar=2) == 101.0
+    # A nan/absent prior level is not a live level.
+    assert level_in_force_at_open(levels, bar=1, entry_bar=0) is None
+    assert level_in_force_at_open(
+        np.array([100.0, np.nan]), bar=2, entry_bar=0
+    ) is None
+    # A static level: the prior value equals the current one.
+    assert level_in_force_at_open(
+        np.full(5, 98.0), bar=4, entry_bar=1
+    ) == 98.0
+
+
+def test_touched_fill_price_uses_the_level_in_force_at_the_open():
+    # A long trailing stop ratcheted to 102 *during* the bar (above the open 100). Only
+    # the prior level 95 was resting at the open — below it — so the open did not gap the
+    # stop: fill at the ratcheted level, not the open.
+    assert (
+        touched_fill_price(
+            side=1, open_price=100.0, level=102.0, target=False, prior_level=95.0
+        )
+        == 102.0
+    )
+    # The same geometry, but the prior level 101 was already through the open 100: a
+    # genuine gap — the resting stop fills at the open.
+    assert (
+        touched_fill_price(
+            side=1, open_price=100.0, level=102.0, target=False, prior_level=101.0
+        )
+        == 100.0
+    )
+    # No prior level (the position's first bar): the open cannot have gapped the stop,
+    # even though the ratcheted level 102 sits above the open.
+    assert (
+        touched_fill_price(
+            side=1, open_price=100.0, level=102.0, target=False, prior_level=None
+        )
+        == 102.0
+    )
+    # Omitting prior_level keeps the static behaviour (test the level itself).
+    assert (
+        touched_fill_price(
+            side=1, open_price=100.0, level=102.0, target=False
+        )
+        == 100.0
+    )
 
 
 # ---------------------------------------------------------------------------

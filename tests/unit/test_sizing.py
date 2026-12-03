@@ -16,6 +16,7 @@ from ube.core.risk import (
     fixed_fraction_size,
     fixed_units_size,
     size_position,
+    size_with_capacity,
     volatility_target_size,
 )
 from ube.core.risk.sizing import _check_affordable, floor_to_step
@@ -264,3 +265,74 @@ def test_lot_conversion_regression_floor_passes_where_upround_breaches():
     _check_affordable(capital, price, np.array([floored]), cost)  # no raise
     with pytest.raises(ConfigError, match="exceeds available capital"):
         _check_affordable(capital, price, np.array([float(up_rounded)]), cost)
+
+
+# ---------------------------------------------------------------------------
+# Account buying-power rule (size_with_capacity, Option A).
+#
+# Leverage is the account's buying power = equity * leverage. Allocation sizers spend
+# it; volatility_target budgets off *unleveraged equity* and is then capped by it. A
+# request beyond the capacity is a loud ConfigError — never a silent clip.
+# ---------------------------------------------------------------------------
+
+
+def test_size_with_capacity_vol_target_sizes_off_unleveraged_equity():
+    # target/vol = 0.5/0.2 = 2.5 turns of *equity*, independent of the leverage knob
+    # (the old code compounded it: 2.5 x 3 = 7.5x). capacity = 30_000 so 2.5x fits.
+    model = SizeModel(kind="volatility_target", value=0.5, vol="v", leverage=3.0)
+    units = size_with_capacity(
+        model, equity=10_000.0, leverage=3.0, price=100.0, vol=0.2
+    )
+    assert units == pytest.approx(250.0)  # 0.5 * 10_000 / (100 * 0.2)
+    assert units * 100.0 == pytest.approx(2.5 * 10_000.0)
+
+
+def test_size_with_capacity_allocation_spends_buying_power():
+    # all_in commits the full buying power (equity * leverage); fixed_fraction commits
+    # its fraction of it. This is the documented "leverage is an exposure multiplier".
+    assert size_with_capacity(
+        SizeModel(kind="all_in", leverage=3.0), equity=10_000.0, leverage=3.0, price=100.0
+    ) == pytest.approx(300.0)
+    assert size_with_capacity(
+        SizeModel(kind="fixed_fraction", value=0.3, leverage=3.0),
+        equity=10_000.0,
+        leverage=3.0,
+        price=100.0,
+    ) == pytest.approx(90.0)  # 0.3 * 30_000 / 100
+
+
+def test_size_with_capacity_vol_target_beyond_buying_power_raises():
+    # target/vol = 0.7/0.2 = 3.5 turns > leverage 3 -> cannot be funded.
+    model = SizeModel(kind="volatility_target", value=0.7, vol="v", leverage=3.0)
+    with pytest.raises(ConfigError, match="exceeds available"):
+        size_with_capacity(model, equity=10_000.0, leverage=3.0, price=100.0, vol=0.2)
+
+
+def test_size_with_capacity_tiny_vol_is_a_loud_rejection():
+    # A near-zero vol implies an enormous notional; it must raise, not size unbounded.
+    model = SizeModel(kind="volatility_target", value=0.1, vol="v")
+    with pytest.raises(ConfigError, match="exceeds available"):
+        size_with_capacity(model, equity=10_000.0, leverage=1.0, price=100.0, vol=1e-9)
+
+
+def test_size_with_capacity_leverage_one_caps_at_equity():
+    # leverage=1 means no buying power beyond equity: an implied >1x exposure rejects.
+    inside = SizeModel(kind="volatility_target", value=0.2, vol="v")
+    assert size_with_capacity(
+        inside, equity=10_000.0, leverage=1.0, price=100.0, vol=0.2
+    ) == pytest.approx(100.0)  # exactly 1.0x
+    outside = SizeModel(kind="volatility_target", value=0.3, vol="v")
+    with pytest.raises(ConfigError, match="exceeds available"):
+        size_with_capacity(outside, equity=10_000.0, leverage=1.0, price=100.0, vol=0.2)
+
+
+def test_size_position_capacity_kwarg_bounds_volatility_target():
+    # The dispatcher holds vol_target to ``capacity`` (default: ``capital``). Passing a
+    # buying power larger than the equity used for sizing lets a leveraged target pass.
+    model = SizeModel(kind="volatility_target", value=0.5, vol="v")
+    with pytest.raises(ConfigError, match="exceeds available"):
+        size_position(model, capital=10_000.0, price=100.0, vol=0.2, capacity=10_000.0)
+    units = size_position(
+        model, capital=10_000.0, price=100.0, vol=0.2, capacity=30_000.0
+    )
+    assert float(units) == pytest.approx(250.0)

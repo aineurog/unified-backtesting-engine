@@ -1543,7 +1543,10 @@ _GAP_ROWS = [
     (100.0, 100.0, 100.0, 100.0),
     (100.0, 100.5, 99.5, 100.0),
     (100.0, 100.5, 99.5, 100.0),
-    (97.0, 100.5, 96.0, 99.0),    # exec: open gaps through the 98 stop
+    # exec: open gaps through the 98 stop. High kept below the reversal short's own stop
+    # (~98.9) so this test isolates the long's gap exit + short open — the reversal leg
+    # being stopped on its own entry bar is exercised separately under next_open.
+    (97.0, 98.5, 96.0, 98.0),
     (99.0, 99.0, 98.5, 99.0),
     (99.0, 99.0, 98.5, 99.0),
 ]

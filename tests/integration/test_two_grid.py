@@ -119,8 +119,8 @@ def test_fine_equals_coarse_is_identical_to_single_grid(engine, timing, tmp_path
 # ---------------------------------------------------------------------------
 
 
-def _coarsened(k: int = 4, n_coarse: int = 10):
-    fine = synthetic_bars("crypto_perp", seed=5, n_bars=n_coarse * k, freq="1h")
+def _coarsened(k: int = 4, n_coarse: int = 10, seed: int = 5):
+    fine = synthetic_bars("crypto_perp", seed=seed, n_bars=n_coarse * k, freq="1h")
     coarse = _coarsen(fine, k)
     signals = from_target(np.ones(n_coarse, dtype=int))
     return fine, coarse, signals
@@ -128,7 +128,10 @@ def _coarsened(k: int = 4, n_coarse: int = 10):
 
 @pytest.mark.parametrize("engine", ["vectorbt", "backtrader"])
 def test_trailing_stop_resolves_on_a_fine_bar_not_the_coarse_bar(engine, tmp_path):
-    fine, coarse, signals = _coarsened()
+    # Seed 6: the position's *entry* fine bar stays inside the 1% trail (so the entry-bar
+    # check under next_open does not close it there), while a later fine bar within the
+    # same coarse bar breaches — the intrabar path only the execution grid can resolve.
+    fine, coarse, signals = _coarsened(seed=6)
     cfg = _config(
         engine=engine,
         execution_timing="next_open",
@@ -311,11 +314,12 @@ def test_nautilus_fine_equals_coarse_is_identical(tmp_path):
 
 @_needs_nautilus
 def test_nautilus_trailing_stop_resolves_on_a_fine_bar(tmp_path):
-    # 1%-trailing on futures: the coarse grid never closes the one-shot position, while the
-    # fine grid catches the intrabar drawdown and exits on a fine bar the coarse grid lacks.
+    # 1%-trailing on futures: the coarse grid closes on a coarse bar, while the fine grid
+    # catches the intrabar drawdown and exits on a fine bar the coarse grid lacks. Seed 6
+    # keeps the entry fine bar inside the trail (so the entry-bar check does not fire it).
     k = 4
     n_coarse = 12
-    fine = synthetic_bars("futures", seed=5, n_bars=n_coarse * k, freq="1h")
+    fine = synthetic_bars("futures", seed=6, n_bars=n_coarse * k, freq="1h")
     coarse = _coarsen(fine, k)
     signals = from_target(np.ones(n_coarse, dtype=int))
     cfg = _nautilus_config(

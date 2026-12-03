@@ -42,6 +42,8 @@ from ube.core.risk.exits import (
     exit_triggered,
     first_reached_exit,
     is_triggered,
+    level_crossed_at_open,
+    level_in_force_at_open,
     open_precedence_exit,
     risk_reward_initial_risk_distance,
     risk_reward_take_profit_level,
@@ -51,6 +53,7 @@ from ube.core.risk.exits import (
     take_profit_level,
     time_exit_mask,
     time_exit_mask_for_entries,
+    touched_fill_price,
     trailing_stop_level,
 )
 from ube.core.risk.sizing import (
@@ -63,6 +66,7 @@ from ube.core.risk.sizing import (
     fixed_units_size,
     floor_to_step,
     size_position,
+    size_with_capacity,
     volatility_target_size,
 )
 
@@ -71,6 +75,7 @@ __all__ = [
     "SizeKind",
     "SizeModel",
     "size_position",
+    "size_with_capacity",
     "AllocationPolicy",
     "EqualWeight",
     "FixedWeight",
@@ -113,6 +118,9 @@ __all__ = [
     "exit_triggered",
     "first_reached_exit",
     "TouchedLevel",
+    "level_crossed_at_open",
+    "level_in_force_at_open",
+    "touched_fill_price",
     "open_precedence_exit",
     "scale_out_fraction",
     "scale_out_plan",

@@ -265,6 +265,7 @@ class BacktraderAdapter(EngineAdapter):
             starting_balance=starting_balance,
             fill_at_open=fill_at_open,
             signal_bar_offset=signal_bar_offset,
+            timing=timing,
             carried=carried,
             pending_execution_bar=pending_execution_bar,
             pending_decision_ts=(

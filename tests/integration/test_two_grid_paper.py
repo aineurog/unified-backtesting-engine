@@ -110,8 +110,8 @@ def _run_paper(engine: str, data, signals, *, execution_data=None, exit=()):
     return state
 
 
-def _coarsened(k: int = 4, n_coarse: int = 10):
-    fine = synthetic_bars("crypto_perp", seed=5, n_bars=n_coarse * k, freq="1h")
+def _coarsened(k: int = 4, n_coarse: int = 10, seed: int = 5):
+    fine = synthetic_bars("crypto_perp", seed=seed, n_bars=n_coarse * k, freq="1h")
     coarse = _coarsen(fine, k)
     signals = from_target(np.ones(n_coarse, dtype=int))
     return fine, coarse, signals
@@ -141,7 +141,9 @@ def test_paper_fine_equals_coarse_is_identical(engine):
 
 @pytest.mark.parametrize("engine", _ENGINES)
 def test_paper_trailing_stop_resolves_on_a_fine_bar(engine):
-    fine, coarse, signals = _coarsened()
+    # Seed 6 (see test_two_grid._coarsened): the entry fine bar stays inside the 1% trail,
+    # so a later fine bar — not the shared coarse boundary — is where the stop resolves.
+    fine, coarse, signals = _coarsened(seed=6)
     state = _run_paper(
         engine, coarse, signals, execution_data=fine, exit=(TrailingStop(0.01),)
     )

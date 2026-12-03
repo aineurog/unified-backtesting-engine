@@ -567,7 +567,11 @@ class NautilusAdapter(EngineAdapter):
             # Slippage is a price-level adjustment, applied to *every* fill: entries,
             # signal/close-exit market fills, and intra-bar stop/target/gap fills alike.
             # A BUY books at price*(1+slip), a SELL at price*(1-slip) (§8).
-            price = float(slipped_price(float(row["last_px"]), side, cost_model.slippage))
+            # ``fill_prices`` overrides the venue's ``last_px`` for the realistic cases the
+            # venue cannot express: an entry-bar exit (next_open) and a level the bar gapped
+            # through (fill at the open, not the trigger). Entries have no override.
+            raw_px = actor.fill_prices.get(str(client_order_id), float(row["last_px"]))
+            price = float(slipped_price(raw_px, side, cost_model.slippage))
             notional = quantity * price * multiplier
             # Cash leg of the fill (§4.6): a buy pays the notional out of the account, a
             # sell pays it back in. Together with the starting-balance cash_movement and

@@ -68,6 +68,9 @@ __all__ = [
     "exit_triggered",
     "first_reached_exit",
     "TouchedLevel",
+    "level_crossed_at_open",
+    "level_in_force_at_open",
+    "touched_fill_price",
     "open_precedence_exit",
     "scale_out_fraction",
     "scale_out_plan",
@@ -1058,6 +1061,85 @@ class TouchedLevel:
     target: bool
 
 
+def level_crossed_at_open(
+    *, side: object, open_price: object, level: object, target: bool
+) -> bool:
+    """Whether ``level`` is already crossed at the bar open — a gap through an exit.
+
+    A ``target`` (take-profit) sits on the profit side (long: above, short: below); a
+    stop sits on the loss side (long: below, short: above). When the open is already at
+    or beyond the level, a resting order fills at the open, not at the level. A
+    non-finite or non-positive ``level`` is not a live level and never counts as crossed.
+    """
+    s = _validate_side(side)
+    op = _validate_positive(open_price, "open_price")
+    try:
+        lv = float(level)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(lv) or lv <= 0.0:
+        return False
+    if target:
+        return op >= lv if s > 0 else op <= lv
+    return op <= lv if s > 0 else op >= lv
+
+
+def level_in_force_at_open(
+    levels: object, *, bar: int, entry_bar: int
+) -> float | None:
+    """The price a resting exit held at ``bar``'s **open**, or ``None`` if there is none.
+
+    A path-dependent level (a trailing stop, chandelier, or trailing ATR stop) is recomputed
+    from the running extreme as a bar prints, so its value on ``bar`` already includes that
+    bar's own high/low — it is *not* the level that was resting when the bar opened. The
+    level actually in force at the open is the one computed as of the **previous** bar. On
+    the position's first bar there is no prior bar of history, so nothing was resting yet
+    (``None``) and the open cannot have gapped it. Static levels are constant, so the prior
+    value equals the current one.
+    """
+    if bar <= entry_bar:
+        return None
+    arr = np.asarray(levels, dtype=np.float64)
+    prior_idx = bar - 1
+    if prior_idx < 0 or prior_idx >= arr.size:
+        return None
+    prior = float(arr[prior_idx])
+    return prior if math.isfinite(prior) and prior > 0.0 else None
+
+
+_NO_PRIOR = object()
+
+
+def touched_fill_price(
+    *,
+    side: object,
+    open_price: object,
+    level: object,
+    target: bool,
+    prior_level: object = _NO_PRIOR,
+) -> float:
+    """Price a touched level actually fills at on its bar: the open on a gap, else the level.
+
+    The single source of truth for realistic stop/target fill pricing. A gap through the
+    level fills at the (worse for a stop, better for a take-profit) open; otherwise the
+    level is reached intra-bar and fills there.
+
+    ``prior_level`` is the level **in force at the bar's open** (see
+    :func:`level_in_force_at_open`) — the reference the open can actually have gapped
+    through. When omitted, the crossing test uses ``level`` itself (correct for a static
+    level). When it is ``None`` (the position's first bar, where nothing was resting yet)
+    the open cannot have gapped the level, so the fill is at ``level`` even when a
+    path-dependent level has since ratcheted past the open.
+    """
+    s = _validate_side(side)
+    op = _validate_positive(open_price, "open_price")
+    lv = _validate_positive(level, "level")
+    ref = lv if prior_level is _NO_PRIOR else prior_level
+    if ref is None:
+        return lv
+    return op if level_crossed_at_open(side=s, open_price=op, level=ref, target=target) else lv
+
+
 def open_precedence_exit(
     *,
     side: object,
@@ -1092,13 +1174,7 @@ def open_precedence_exit(
         lv = float(t.level)
         if not math.isfinite(lv) or lv <= 0.0:
             continue
-        if t.target:
-            crossed = op >= lv if s > 0 else op <= lv
-        elif s > 0:
-            crossed = op <= lv
-        else:
-            crossed = op >= lv
-        if crossed:
+        if level_crossed_at_open(side=s, open_price=op, level=lv, target=t.target):
             gapped.append((abs(op - lv), t.reason))
     if gapped:
         # A single open can only be past one side, but rank defensively so an exact tie

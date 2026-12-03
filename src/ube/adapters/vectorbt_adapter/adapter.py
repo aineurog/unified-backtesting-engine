@@ -21,6 +21,7 @@ backtrader and nautilus fill at. The *reason* is classified against the same cor
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, cast
@@ -78,7 +79,7 @@ from ube.core.fx import stablecoin_peg_rate, warn_stablecoin_peg
 from ube.core.instrument import allows_short
 from ube.core.ledger import EventLedger, EventType, FXSeries, LedgerEvent, funding_payments
 from ube.core.result import BacktestResult
-from ube.core.risk.sizing import _entry_fee_rate, size_position
+from ube.core.risk.sizing import size_with_capacity
 from ube.core.signals import Signals, validate_long_only
 
 __all__ = ["VectorbtAdapter"]
@@ -104,31 +105,26 @@ def _target_quantity(
     vbt_inst: VbtInstrument,
     leverage: float = 1.0,
 ) -> float:
-    """Target units for one entry via the core sizer (§6.3).
+    """Target units for one entry under the shared buying-power rule (§6.3).
 
-    Mirrors the Nautilus actor: the sizing ``leverage`` is applied as an exposure multiplier
-    on the allocated capital (``leveraged_capital = capital * leverage`` -> ``qty = notional /
-    price``), so a leveraged position in vectorbt matches Nautilus for the same config. The
-    ``cost_model`` is passed through so fee-aware sizers (``all_in`` / ``equal_weight``) reserve
-    the entry fee up front (§7.1) — the same fix applied to the Nautilus actor — instead of
-    spending 100% of equity on units and letting the engine's commission push the account
-    negative.
-
-    The ``leverage`` parameter is the effective leverage after applying any account-type
-    override (cash accounts force ``leverage=1.0``); it replaces the sizing model's own
-    ``leverage`` field for this calculation. The resulting quantity is always *floored* to
-    the asset-class lot increment — never rounded up — mirroring the Nautilus actor, where an
-    up-rounded quantity can exceed the size the affordability guard verified by up to one
-    lot's notional + fee, pushing the account negative (§7.1). ``equal_weight`` sizes against
-    ``n=1`` (the single-instrument run), matching the actor's call.
+    Delegates the semantics to :func:`~ube.core.risk.sizing.size_with_capacity` so every
+    engine sizes identically: allocation sizers spend ``equity * leverage`` of buying
+    power; ``volatility_target`` budgets off unleveraged ``equity`` and is capped by that
+    buying power. ``leverage`` is the effective leverage after any account-type override
+    (cash accounts force ``1.0``). The result is *floored* to the asset-class lot
+    increment — never rounded up — so the final notional cannot exceed the size the
+    affordability guard verified (§7.1). ``equal_weight`` sizes against ``n=1`` (the
+    single-instrument run), matching the actor's call.
     """
-    leveraged = equity * leverage
-    kwargs: dict[str, Any] = dict(capital=leveraged, price=price, cost_model=cost_model)
-    if sizing.kind == "equal_weight":
-        kwargs["n"] = 1
-    if vol is not None:
-        kwargs["vol"] = vol
-    qty = float(size_position(sizing, **kwargs))
+    qty = size_with_capacity(
+        sizing,
+        equity=equity,
+        leverage=leverage,
+        price=price,
+        n=1 if sizing.kind == "equal_weight" else None,
+        vol=vol,
+        cost_model=cost_model,
+    )
     return float(floor_to_increment(qty, vbt_inst.size_increment))
 
 
@@ -171,20 +167,21 @@ def _build_size_series(
     vbt_inst: VbtInstrument,
     *,
     leverage: float = 1.0,
-    settlement: str = "USD",
     exits: tuple[Any, ...] = (),
     aux_data: Mapping[str, Any] | None = None,
     signals: Signals | None = None,
     allow_short: bool = False,
-    execution_timing: str = "same_close",
-) -> tuple[pd.Series, dict[tuple[int, int], float]]:
-    """Per-bar ``size`` (amount) array plus the reversal legs vectorbt dropped.
+    execution_timing: ExecutionTiming = "same_close",
+) -> tuple[pd.Series, dict[tuple[int, int], float], float]:
+    """Per-bar ``size`` (amount) array, the reversal legs vectorbt dropped, and ``init_cash``.
 
-    Mirrors the reference iterative sizing loop but uses the core sizer and the running account
-    equity before each entry (vectorbt cannot size off equity by itself). The equity tracks the
-    slipped PnL (§8), and a market-rejection check surfaces an ``EngineError`` when a
-    sized entry cannot be funded (matching the Nautilus venue rejection on insufficient
-    margin/cash).
+    Mirrors the reference iterative sizing loop but uses the shared buying-power sizer and
+    the running account equity before each entry (vectorbt cannot size off equity by
+    itself). The equity tracks the slipped PnL (§8). The core sizer raises on any request
+    beyond the account buying power. The returned ``init_cash`` is the cash a
+    faithfully-filling engine needs along the realised path so vectorbt does not silently
+    clip an approved size; the fold still books the *unleveraged* ``starting_balance``, so
+    this only affects fill plumbing, never reported equity.
 
     The per-unit realised PnL and the exit-bar size clear use the same core re-location as the
     fold (:func:`core_stop_override`, then the forward :func:`core_stop_exit_window` scan
@@ -205,6 +202,8 @@ def _build_size_series(
     n = data.n_bars
     size = np.full(n, np.nan, dtype=np.float64)
     running = float(starting_balance)
+    # Peak cash a faithfully-filling engine needs to avoid clipping any approved size.
+    max_need = 0.0
     multiplier = vbt_inst.contract_multiplier
     slip = float(cost_model.slippage if cost_model is not None else 0.0)
     # Native vectorbt entries, so a reversal that vectorbt itself opened is never
@@ -236,6 +235,7 @@ def _build_size_series(
             entry_bar=entry_bar,
             exit_bar=exit_bar,
             aux_data=aux_data,
+            timing=execution_timing,
         )
         if core_exit is not None:
             exit_bar, raw_exit, _reason = core_exit
@@ -245,7 +245,8 @@ def _build_size_series(
             # book the first later core trigger — risk level or signal/flip close — so the
             # equity sizing the next entry matches the close the fold actually books.
             exit_reason = classify_exit_reason(
-                exits, data, side, slipped_entry, entry_bar, exit_bar, aux_data, signals
+                exits, data, side, slipped_entry, entry_bar, exit_bar, aux_data, signals,
+                timing=execution_timing,
             )
             if exit_reason == "end_of_run":
                 late_exit = core_stop_exit_window(
@@ -257,6 +258,7 @@ def _build_size_series(
                     exit_bar=exit_bar,
                     aux_data=aux_data,
                     signals=signals,
+                    timing=execution_timing,
                 )
                 if late_exit is not None:
                     exit_bar, raw_exit, _reason = late_exit
@@ -289,23 +291,21 @@ def _build_size_series(
             if 0 <= exit_bar < n:
                 size[exit_bar] = 0.0
             continue
-        # Market-rejection surfacing (§4.5): mirroring the Nautilus actor, re-verify the
-        # FINAL venue-quantized quantity against the leveraged capacity only when the entry
-        # carries a fee (fee_rate > 0) — a zero-fee run tolerates a sub-lot notional overhang
-        # from lot rounding (the §7.1 residual accepted by the actor). ``volatility_target``
-        # sizing is exempt — it is a volatility-budget model that intentionally sizes beyond
-        # unleveraged equity.
-        if sizing.kind != "volatility_target" and _entry_fee_rate(cost_model) > 0.0:
-            unit_cash = qty * slipped_entry
-            entry_fee = float(fill_cost(cost_model, notional=unit_cash)) if cost_model else 0.0
-            required = unit_cash + entry_fee
-            capacity = running * leverage
-            if required > capacity * (1.0 + 1e-9):
-                raise EngineError(
-                    f"market order rejected by the venue: insufficient funds at bar "
-                    f"{entry_bar} — requires {required:.6g} {settlement}, "
-                    f"available {capacity:.6g} {settlement}"
-                )
+        # Fund vectorbt just enough that it never clips an approved size. UBE does not
+        # read vectorbt's cash (reported equity is folded from fills against the
+        # unleveraged ``starting_balance``), so ``init_cash`` is pure fill plumbing: it
+        # must cover each entry's notional + fee on the realised net-cash path. The core
+        # sizer has already rejected any request beyond the account buying power, so this
+        # only records the cash a faithfully-filling engine would need at each entry.
+        raw_vbt_entry = (
+            float(data.open[entry_bar])
+            if execution_timing == "next_open"
+            else float(data.close[entry_bar])
+        )
+        entry_outlay = qty * raw_vbt_entry
+        if cost_model is not None:
+            entry_outlay += float(fill_cost(cost_model, notional=qty * raw_vbt_entry))
+        max_need = max(max_need, entry_outlay - (running - starting_balance))
         if 0 <= entry_bar < n:
             size[entry_bar] = qty
         if 0 <= exit_bar < n:
@@ -331,6 +331,17 @@ def _build_size_series(
                 sizing, synth_entry, running, synth_vol, cost_model, vbt_inst, leverage
             )
             if synth_qty > 0.0:
+                synth_raw = (
+                    float(data.open[exit_bar])
+                    if execution_timing == "next_open"
+                    else float(data.close[exit_bar])
+                )
+                synth_outlay = synth_qty * synth_raw
+                if cost_model is not None:
+                    synth_outlay += float(
+                        fill_cost(cost_model, notional=synth_qty * synth_raw)
+                    )
+                max_need = max(max_need, synth_outlay - (running - starting_balance))
                 synth_exit = resolve_synthesized_exit(
                     exits,
                     data,
@@ -340,6 +351,7 @@ def _build_size_series(
                     entry_bar=exit_bar,
                     aux_data=aux_data,
                     allow_short=allow_short,
+                    timing=execution_timing,
                 )
                 if synth_exit is not None:
                     _s_bar, s_raw_exit, _s_reason, _s_reopen = synth_exit
@@ -348,7 +360,42 @@ def _build_size_series(
                     )
                     running += synth_pnl * synth_qty
                 synthesized[(exit_bar, reopen)] = synth_qty
-    return pd.Series(size, index=data.timestamps), synthesized
+    # A faithful engine needs at least this much cash so no approved size is clipped.
+    # Keep the legacy capacity floor so a run with no (or tiny) trades still funds the
+    # nominal first entry identically.
+    init_cash = max(max_need, starting_balance * leverage) * (1.0 + 1e-12)
+    return pd.Series(size, index=data.timestamps), synthesized, init_cash
+
+
+def _verify_fills_not_clipped(
+    records: pd.DataFrame, size_series: pd.Series, data: MarketData
+) -> None:
+    """Raise if vectorbt silently clipped an approved entry size (§7.1).
+
+    ``size=amount`` makes vectorbt reduce an order to whatever its cash can fund when the
+    requested notional exceeds it; left unchecked that silently understates exposure (the
+    original vol-target bug). ``_build_size_series`` funds the second pass so this should
+    never fire on an approved size, but vectorbt is the one component we do not control —
+    a filled quantity that differs from the requested one is a loud engine error, never a
+    silent partial.
+    """
+    if not len(records):
+        return
+    ts = bar_timestamps_ns(data)
+    for _, trade in records.iterrows():
+        entry_bar = bar_index(ts, pd.Timestamp(trade["Entry Timestamp"]))
+        if not (0 <= entry_bar < len(size_series)):
+            continue
+        requested = float(size_series.iloc[entry_bar])
+        if not math.isfinite(requested) or requested <= 0.0:
+            continue
+        actual = abs(float(trade["Size"]))
+        if not math.isclose(actual, requested, rel_tol=1e-9, abs_tol=1e-12):
+            raise EngineError(
+                f"vectorbt clipped an approved entry at bar {entry_bar}: requested "
+                f"{requested:.10g} units but filled {actual:.10g} — the account cannot "
+                f"fund the sized position (check leverage / sizing value)"
+            )
 
 
 def _fx_series_grid(
@@ -527,10 +574,11 @@ class VectorbtAdapter(EngineAdapter):
         fees = float(cost_model.commission)
         inputs = apply_time_exits(inputs, exits, data)
 
-        # Two-pass sizing: nominal 1-unit run to learn entry prices, then core-sized run.
-        # §3.2: the portfolio is funded with the *leveraged* capital (``starting_balance *
-        # eff_leverage``) so long entries are not affordability-capped by vectorbt's raw
-        # cash check — the sized quantities already reflect leverage via the size series.
+        # Two-pass sizing: nominal 1-unit run to learn entry prices, then the core-sized
+        # run. ``init_cash`` is only fill plumbing (reported equity is folded from fills
+        # against the unleveraged ``starting_balance``); the first pass sizes 1 unit, so
+        # funding it at capacity is enough, and the second pass funds exactly what the
+        # sized sequence needs (``_build_size_series``) so vectorbt never clips.
         pf = build_portfolio(
             inputs,
             init_cash=starting_balance * eff_leverage,
@@ -544,25 +592,30 @@ class VectorbtAdapter(EngineAdapter):
         records = pf.trades.records_readable
         synthesized: dict[tuple[int, int], float] = {}
         if len(records):
-            size_series, synthesized = _build_size_series(
-                records,
-                data,
-                sizing,
-                starting_balance,
-                vol_arr,
-                cost_model,
-                vbt_inst,
-                leverage=eff_leverage,
-                settlement=settlement,
-                exits=exits,
-                aux_data=aux_data,
-                signals=exec_signals,
-                allow_short=allow_short,
-                execution_timing=config.execution_timing,
-            )
+            # A sized request beyond the account buying power is a loud engine error on
+            # every engine (backtrader/nautilus wrap their run the same way) — never a
+            # silently clipped partial (the old vol-target bug).
+            try:
+                size_series, synthesized, sized_init_cash = _build_size_series(
+                    records,
+                    data,
+                    sizing,
+                    starting_balance,
+                    vol_arr,
+                    cost_model,
+                    vbt_inst,
+                    leverage=eff_leverage,
+                    exits=exits,
+                    aux_data=aux_data,
+                    signals=exec_signals,
+                    allow_short=allow_short,
+                    execution_timing=config.execution_timing,
+                )
+            except ConfigError as exc:
+                raise EngineError(f"vectorbt sizing rejected: {exc}") from exc
             pf = build_portfolio(
                 inputs,
-                init_cash=starting_balance * eff_leverage,
+                init_cash=sized_init_cash,
                 fees=fees,
                 sl_stop=sl_stop,
                 tp_stop=tp_stop,
@@ -571,6 +624,7 @@ class VectorbtAdapter(EngineAdapter):
                 price=fill_price,
             )
             records = pf.trades.records_readable
+            _verify_fills_not_clipped(records, size_series, data)
 
         ledger = self._fold(
             pf=pf,
@@ -880,6 +934,7 @@ class VectorbtAdapter(EngineAdapter):
                 entry_bar=entry_bar,
                 exit_bar=exit_bar,
                 aux_data=aux_data,
+                timing=execution_timing,
             )
             if core_exit is not None:
                 exit_bar, raw_exit, exit_reason = core_exit
@@ -896,6 +951,7 @@ class VectorbtAdapter(EngineAdapter):
                     exit_bar,
                     aux_data,
                     exec_signals,
+                    timing=execution_timing,
                 )
                 # An ``end_of_run`` label on a closed record means no core exit and no signal
                 # fired on vectorbt's own exit bar: its frozen entry-anchored fraction stop
@@ -914,6 +970,7 @@ class VectorbtAdapter(EngineAdapter):
                         exit_bar=exit_bar,
                         aux_data=aux_data,
                         signals=exec_signals,
+                        timing=execution_timing,
                     )
                     if late_exit is not None:
                         exit_bar, raw_exit, exit_reason = late_exit
@@ -1038,6 +1095,7 @@ class VectorbtAdapter(EngineAdapter):
                         entry_bar=exit_bar,
                         aux_data=aux_data,
                         allow_short=allow_short,
+                        timing=execution_timing,
                     )
                     synth_decision_bar = decision_index(exit_bar, execution_timing)
                     synth_eval_action = "long_entry" if reopen > 0 else "short_entry"

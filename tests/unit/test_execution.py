@@ -20,6 +20,7 @@ from ube.core.execution import (
     decision_index,
     execution_index,
     execution_price,
+    first_risk_check_bar,
     is_valid_execution_timing,
     shift_signals,
     validate_execution_timing,
@@ -103,6 +104,14 @@ def test_decision_index_is_the_inverse() -> None:
     assert decision_index(0, "next_open") is None
     assert decision_index(3, "next_open") == 2
     assert decision_index(3, "next_close") == 2
+
+
+def test_first_risk_check_bar_only_checks_the_entry_bar_under_next_open() -> None:
+    # next_open fills at the entry bar's open, so that bar's range is checkable; the
+    # close-fill timings cannot be stopped before the next bar.
+    assert first_risk_check_bar(5, "next_open") == 5
+    assert first_risk_check_bar(5, "same_close") == 6
+    assert first_risk_check_bar(5, "next_close") == 6
 
 
 def test_execution_price_uses_open_for_next_open_and_close_otherwise() -> None:

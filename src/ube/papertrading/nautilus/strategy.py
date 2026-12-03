@@ -3,7 +3,7 @@
 Ports ``sim_nautilus.strategy.SignalBracketStrategy`` but, for the T3 vertical slice, submits
 plain MARKET orders driven by the *same* ``decide_action`` logic the recording backend uses
 (§9.4 comparability) — no bespoke accounting. Sizing comes from
-``core.risk.sizing.size_position`` + ``floor_to_step``; fills are bridged to ube
+``core.risk.sizing.size_with_capacity`` + ``floor_to_step``; fills are bridged to ube
 ``LedgerEvent``s (the ``EventLedger`` is the single source of truth, §4.6).
 
 Risk exits (TP/SL/ATR/trailing/chandelier/time) fire from the same
@@ -15,7 +15,7 @@ time exits fill at the bar close; the slice otherwise exits on the signal
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from nautilus_trader.config import StrategyConfig
@@ -29,8 +29,9 @@ from nautilus_trader.trading.strategy import Strategy
 from ube.core.cost import fill_cost, slipped_price
 from ube.core.data import MarketData
 from ube.core.errors import DataShapeError
+from ube.core.execution import ExecutionTiming, first_risk_check_bar
 from ube.core.ledger import EventType, LedgerEvent
-from ube.core.risk.aux import atr_from_aux
+from ube.core.risk.aux import atr_from_aux, resolve_vol_for_sizing
 from ube.core.risk.exits import (
     ATRStop,
     ChandelierExit,
@@ -42,10 +43,12 @@ from ube.core.risk.exits import (
     exit_level,
     exit_triggered,
     first_reached_exit,
+    level_in_force_at_open,
     open_precedence_exit,
     scale_out_fraction,
+    touched_fill_price,
 )
-from ube.core.risk.sizing import floor_to_step, size_position
+from ube.core.risk.sizing import floor_to_step, size_with_capacity
 from ube.papertrading.core import decide_action
 from ube.papertrading.state import ExitSeed
 
@@ -162,7 +165,9 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         # ``(exit_reason, fraction, level_price)`` and applied the moment that fill
         # arrives, so the exit still books on the bar that triggered it instead of being
         # silently dropped and re-evaluated on a later bar.
-        self._pending_risk_exit: tuple[str, float, float | None] | None = None
+        # (reason, fraction, execution price, trigger ts) of a risk exit detected while
+        # the entry order is still in flight; applied once its fill lands.
+        self._pending_risk_exit: tuple[str, float, float, int] | None = None
         # Bar history for exit level computation (vectorized, §8). Stored as
         # raw Bar objects to rebuild MarketData for exit_triggered.
         self._bars: list[Bar] = []
@@ -435,6 +440,49 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
             )
         return arr[: md.n_bars]
 
+    def _sizing_vol(self, md: MarketData) -> float | None:
+        """Resolve the ``volatility_target`` vol estimate at the current bar (§6.3).
+
+        Mirrors the backtest actor: a precomputed per-window array is seed-padded and
+        sliced onto the strategy grid (the same alignment ``_resolve_exit_atr`` uses); a
+        ``MarketData`` aux is turned into ``ATR/price`` internally. The entry bar's value
+        (the last resolved element) sizes the position — never the series' first value.
+        """
+        sizing = self.config.sizing
+        if sizing is None or sizing.kind != "volatility_target":
+            return None
+        name = str(sizing.vol)
+        raw = (self._aux_data or {}).get(name)
+        if isinstance(raw, MarketData):
+            arr = resolve_vol_for_sizing(sizing, self._aux_data, md)
+        elif raw is None:
+            # The canonical resolver raises the ConfigError for a missing/unsupplied name.
+            arr = resolve_vol_for_sizing(sizing, self._aux_data, md)
+        else:
+            arr = np.asarray(raw, dtype=np.float64)
+            if arr.ndim != 1:
+                raise DataShapeError(
+                    f"aux_data[{name!r}] precomputed vol must be 1-D; got shape {arr.shape}"
+                )
+            if self._window_bars and arr.shape[0] != self._window_bars:
+                raise DataShapeError(
+                    f"aux_data[{name!r}] has {arr.shape[0]} bars but this step's data "
+                    f"window has {self._window_bars} — precomputed aux arrays must align "
+                    "with the MarketData passed to step() (§5.2)"
+                )
+            n_seen = md.n_bars - self._n_seed_bars
+            if arr.shape[0] < n_seen:
+                raise DataShapeError(
+                    f"aux_data[{name!r}] has {arr.shape[0]} bars but the strategy has "
+                    f"replayed {n_seen} window bars ({self._n_seed_bars} resume seed bars)"
+                )
+            if self._n_seed_bars:
+                arr = np.concatenate(
+                    [np.full(self._n_seed_bars, arr[0], dtype=np.float64), arr]
+                )
+            arr = arr[: md.n_bars]
+        return float(arr[-1])
+
     def _check_risk_exits(self) -> tuple[str, float, float | None] | None:
         """Return ``(exit_reason, fraction, level)`` for the first exit this bar reached.
 
@@ -460,8 +508,17 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         # The action taken on the current bar was decided ``decision_bar_offset`` bars
         # earlier (§6.1); evaluate the trigger on the decision bar, not the execution bar.
         check_bar = cur_bar - self._decision_offset
+        # §8 timing: the position can only be affected on a bar whose high/low prints
+        # *after* it exists. next_open fills at the entry bar's open, so that bar is
+        # checkable; same_close/next_close fill at its close, so the first check is the
+        # next bar. ``first_risk_check_bar`` is the single source of that rule (backtest,
+        # paper and vbt all gate on it).
         if check_bar < 0 or (
-            self._entry_bar is not None and check_bar < self._entry_bar
+            self._entry_bar is not None
+            and check_bar
+            < first_risk_check_bar(
+                self._entry_bar, cast(ExecutionTiming, self._execution_timing)
+            )
         ):
             return None
         # Resolve aux_data for ATR-based exits (backtest parity §5.2).
@@ -516,15 +573,27 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
                 level: float | None = None
                 if not isinstance(cfg, TimeExit) and getattr(cfg, "trigger", None) == "touched":
                     try:
-                        level = float(
-                            exit_level(
-                                cfg,
-                                market_data=md,
-                                side=self._sim_side,
-                                entry_price=self._entry_price,
-                                entry_bar=self._entry_bar,
-                                atr_series=atr_series,
-                            )[check_bar]
+                        lvl_arr = exit_level(
+                            cfg,
+                            market_data=md,
+                            side=self._sim_side,
+                            entry_price=self._entry_price,
+                            entry_bar=self._entry_bar,
+                            atr_series=atr_series,
+                        )
+                        # A resting level the bar gapped through fills at the open, not the
+                        # level (else unchanged) — the single core rule every engine uses.
+                        # The gap test uses the level in force at the open (the prior bar's):
+                        # a path-dependent level ratcheted past this bar's open is not a gap,
+                        # and the position's first bar (nothing resting yet) cannot gap.
+                        level = touched_fill_price(
+                            side=self._sim_side,
+                            open_price=float(md.open[check_bar]),
+                            level=float(lvl_arr[check_bar]),
+                            target=(reason == "take_profit"),
+                            prior_level=level_in_force_at_open(
+                                lvl_arr, bar=check_bar, entry_bar=self._entry_bar
+                            ),
                         )
                     except Exception:
                         level = None
@@ -595,17 +664,22 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
                         str(name), aux_atr[name], md, atr_cfg.period
                     )
             try:
-                level = float(
-                    exit_level(
-                        cfg,
-                        market_data=md,
-                        side=self._sim_side,
-                        entry_price=self._entry_price,
-                        entry_bar=self._entry_bar,
-                        atr_series=atr_series,
-                    )[cur_bar]
+                lvl_arr = exit_level(
+                    cfg,
+                    market_data=md,
+                    side=self._sim_side,
+                    entry_price=self._entry_price,
+                    entry_bar=self._entry_bar,
+                    atr_series=atr_series,
                 )
             except Exception:
+                continue
+            # The open can only have gapped a level that was resting when it printed — the
+            # prior bar's level, not a path-dependent level ratcheted past the open since.
+            level = level_in_force_at_open(
+                lvl_arr, bar=cur_bar, entry_bar=self._entry_bar
+            )
+            if level is None:
                 continue
             touched.append(TouchedLevel(reason, level, target=(reason == "take_profit")))
         resolved = open_precedence_exit(
@@ -684,12 +758,10 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
             )
             # A ``touched`` stop/target fills natively *inside* the bar in the backtest, so
             # the position is flat before the bar's signal is applied and a same-bar
-            # reversal still opens on the next bar there. This backend models the touched
-            # exit as a next-bar close decision, so without carrying the reversal forward
-            # the same-bar signal would be dropped — a paper/backtest divergence. Close-only
-            # exits (``level is None``, incl. TimeExit) deliberately drop the signal, which
-            # is what the backtest actor does. Only a full close can carry a reversal; a
-            # partial scale-out leaves a position open.
+            # reversal still opens on the next bar there. Close-only exits (``level is
+            # None``, incl. TimeExit) deliberately drop the signal, which is what the
+            # backtest actor does. Only a full close can carry a reversal; a partial
+            # scale-out leaves a position open.
             after_exit_side = 0
             if (
                 exit_level_price is not None
@@ -707,19 +779,41 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
                 )
                 if action == "reverse":
                     after_exit_side = -int(self._sim_side)
-            self._queue_decision(
-                {
-                    "kind": "exit",
-                    "reason": reason,
-                    "fraction": float(fraction),
-                    "level": (
-                        None if exit_level_price is None else float(exit_level_price)
-                    ),
-                    "after_exit_side": after_exit_side,
-                    "ts": int(self._hist_ts),
-                },
-                exec_price,
-            )
+            pending = {
+                "kind": "exit",
+                "reason": reason,
+                "fraction": float(fraction),
+                "level": (
+                    None if exit_level_price is None else float(exit_level_price)
+                ),
+                # The same-bar signal reversal is handled below as an ordinary entry, not
+                # coupled to this exit: the stop fills intra-bar, but the flipped signal
+                # still opens on its own execution bar (next_open → next bar's open).
+                "after_exit_side": 0,
+                "ts": int(self._hist_ts),
+            }
+            if exit_level_price is not None:
+                # A ``touched`` stop/target fills *inside* the bar it triggers (intra-bar),
+                # regardless of ``execution_timing`` — deferring it to the next bar would
+                # book it one bar late versus the backtest/vbt/backtrader engines. Close-only
+                # and time exits (``level is None``) keep the decision→next-bar model.
+                self._execute_decision(pending, exec_price)
+                # The reversal (if the exit's bar also flipped the target) leaves the flat
+                # position open on the opposite side. Queue it as a normal entry so it
+                # executes on the next bar under next_open — including when the touched exit
+                # fell in the entry fill-lag window (stashed) and the position only exists
+                # after this bar, which would otherwise drop the reversal.
+                if after_exit_side != 0:
+                    self._queue_decision(
+                        {
+                            "kind": "open",
+                            "side": int(after_exit_side),
+                            "ts": int(self._hist_ts),
+                        },
+                        exec_price,
+                    )
+            else:
+                self._queue_decision(pending, exec_price)
             return
 
         # — Funding carry (T5) — accrues on *every* bar the position is open, regardless of
@@ -831,24 +925,12 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         """
         kind = pending.get("kind")
         if kind == "exit":
-            after_exit_side = int(pending.get("after_exit_side", 0) or 0)
-            # Fill lag: the entry has not landed yet, so ``_execute_risk_exit`` stashes the
-            # exit against it; there is no established position to reverse here.
-            lagged = self._sim_qty <= 0 and self._pending_open_qty > 0
             self._execute_risk_exit(
                 str(pending.get("reason", "")),
                 float(pending.get("fraction", 1.0)),
                 None if pending.get("level") is None else float(pending["level"]),
                 exec_price,
             )
-            # Touched exit + same-bar reversal: close at the level (done above), then open
-            # the saved opposite side on this execution bar — mirroring the backtest, where
-            # the native stop fills intra-bar and the signal reopens on the same schedule.
-            if after_exit_side != 0 and not lagged:
-                self._submit_open(after_exit_side, exec_price)
-                self._entry_bar = len(self._bars) - 1
-                self._entry_price = self._slipped(exec_price, after_exit_side)
-                self._last_funding_ns = self._hist_ts
             return
         close_first = kind in ("close", "reverse")
         desired = int(pending.get("side", 0)) if kind in ("open", "reverse") else 0
@@ -906,7 +988,12 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         # ``_submit_close`` has nothing to close. Stash the exit instead of dropping it —
         # it is applied in ``on_order_filled`` the moment the entry fill lands.
         if self._sim_qty <= 0 and self._pending_open_qty > 0:
-            self._pending_risk_exit = (reason, fraction, exit_level_price)
+            # Carry both the trigger bar and the execution price. The synthetic close books
+            # on the trigger bar, but prices at this bar's execution price (``close_price``:
+            # the touched level, or the bar open/close for a close-form exit) — not the
+            # stranded entry fill's bar close, which would price a ``next_open`` close at
+            # the wrong bar.
+            self._pending_risk_exit = (reason, fraction, close_price, self._hist_ts)
         else:
             self._submit_close(close_price, fraction=fraction, exit_reason=reason)
         if fraction >= 1.0 - 1e-12:
@@ -935,6 +1022,10 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         fill_price: float | None = None
         if hasattr(self, "_close_prices"):
             fill_price = self._close_prices.pop(coid, None)
+        # A risk exit that fired before this entry fill landed is applied *after* the
+        # entry's own events are appended, so the returned event stream stays
+        # chronological (entry on its bar, then the close on the later trigger bar).
+        pending_risk: tuple[str, float, float | None, int] | None = None
 
         if is_open:
             exit_reason: str | None = None
@@ -980,25 +1071,11 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
             else:
                 self._extreme_price = None
                 self._atr_window = []
-            # A risk exit that triggered before this entry fill landed (fill lag): close
-            # now that the quantity is known, at the level of the bar that triggered it, so
-            # the reason and price match the backtest / vbt / backtrader engines.
-            if self._pending_risk_exit is not None:
-                pending_reason, pending_fraction, pending_level = self._pending_risk_exit
-                self._pending_risk_exit = None
-                if pending_fraction >= 1.0 - 1e-12:
-                    px = pending_level if pending_level is not None else self._last_close
-                    self._emit_synthetic_close(px, exit_reason=pending_reason)
-                    self._sim_side = 0
-                    self._sim_qty = 0.0
-                    self._entry_bar = None
-                    self._entry_price = None
-                    self._reset_exit_seed()
-                else:
-                    partial = self._sim_qty * pending_fraction
-                    px = pending_level if pending_level is not None else self._last_close
-                    self._emit_synthetic_close(px, quantity=partial, exit_reason=pending_reason)
-                    self._sim_qty -= partial
+            # A risk exit that triggered before this entry fill landed (fill lag): the
+            # quantity is now known, but defer applying it until *after* the entry fill's
+            # events are appended (below) so the two book in chronological order.
+            pending_risk = self._pending_risk_exit
+            self._pending_risk_exit = None
         elif is_close:
             exit_reason = close_reason or "signal"
             # Release the in-flight close-leg reserve: the fill below books the real
@@ -1079,6 +1156,30 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
                 ts_override=hist,
             )
         )
+        # Apply a risk exit that triggered before this entry fill landed *after* the
+        # entry's events, so the stream reads entry-on-its-bar then close-on-the-later
+        # trigger bar. The full-close branch flattens; the partial branch (scale-out)
+        # keeps the entry reference on the surviving remainder.
+        if pending_risk is not None:
+            pending_reason, pending_fraction, px, pending_ts = pending_risk
+            if pending_fraction >= 1.0 - 1e-12:
+                self._emit_synthetic_close(
+                    px, exit_reason=pending_reason, ts_override=pending_ts
+                )
+                self._sim_side = 0
+                self._sim_qty = 0.0
+                self._entry_bar = None
+                self._entry_price = None
+                self._reset_exit_seed()
+            else:
+                partial = self._sim_qty * pending_fraction
+                self._emit_synthetic_close(
+                    px,
+                    quantity=partial,
+                    exit_reason=pending_reason,
+                    ts_override=pending_ts,
+                )
+                self._sim_qty -= partial
 
     # -- synthetic close for fill-lag reversals ----------------------------- #
 
@@ -1088,6 +1189,7 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         *,
         quantity: float | None = None,
         exit_reason: str = "signal",
+        ts_override: int | None = None,
     ) -> None:
         """Emit a synthetic close when the prior fill hasn't landed yet.
 
@@ -1117,7 +1219,10 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         close_side = -self._sim_side  # sell to close long, buy to close short
         price = self._slipped(price, close_side)
         notional = qty * price * self._multiplier
-        hist = self._hist_ts
+        # Book on the bar that *triggered* the exit, not the (later) bar the stranded entry
+        # fill finally lands on — the sandbox delivers the entry fill one bar after its
+        # submission, but the position was exposed (and the level touched) on the trigger bar.
+        hist = ts_override if ts_override is not None else self._hist_ts
         # No venue order backs this close (the fill lag strands it), so mint a
         # deterministic synthetic id and book the submission first: every fill must be
         # traceable to an order (§4.6).
@@ -1240,21 +1345,27 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         # submitted on this or the previous bar has its fill still in flight, so
         # ``_submit_close`` reserves the anticipated close cash leg in
         # ``_inflight_close_legs`` (added back into ``_current_balance``) and releases it
-        # when the fill lands. That keeps the sizing capital equal to post-close equity on
+        # when the fill lands. That keeps the sizing equity equal to post-close equity on
         # a same-bar reversal *and* on a next-bar flip after a risk exit — the two live
         # defects being, respectively, a ~-90k "capital must be non-negative" crash and
         # ~11x oversized flips. Seeding the open-position mark into the balance (or adding
         # it here) would double-count the notional on a resumed same-bar reversal.
-        capital = self._current_balance * self._leverage
-        raw = size_position(
+        # Shared buying-power rule: allocation sizers spend ``equity * leverage``;
+        # volatility_target budgets off equity and is capped by that buying power.
+        vol: float | None = None
+        if self.config.sizing.kind == "volatility_target":
+            md = self._build_market_data()
+            if md is not None and md.n_bars:
+                vol = self._sizing_vol(md)
+        scalar = size_with_capacity(
             self.config.sizing,
-            capital=capital,
+            equity=float(self._current_balance),
+            leverage=float(self._leverage),
             price=price,
+            n=1 if self.config.sizing.kind == "equal_weight" else None,
+            vol=vol,
             cost_model=self.config.cost_model,
         )
-        # ``size_position`` returns a 0-d ``ndarray`` (plan blocker #13); reduce to a plain
-        # float via ``.item()`` so ``make_qty`` / ``floor_to_step`` get a scalar.
-        scalar = float(np.asarray(raw).item())
         step = self._lot_step()
         stepped = floor_to_step(scalar, step)
         return instr.make_qty(float(stepped))

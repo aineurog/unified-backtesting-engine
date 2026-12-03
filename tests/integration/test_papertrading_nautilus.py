@@ -326,13 +326,13 @@ def test_atr_stop_aligns_when_aux_index_is_us_resolution() -> None:
     # Wilder ATR (period 2) over the aux: [2, 1.75, 2.325, ...]; shifted one bar and
     # primed, atr[2] = 1.75 → level = 100 - 1.0*1.75 = 98.25. Bar 2's low (96.9) touches
     # it; bar 2's low is *above* the trailing-collapse level (100 - atr[-1] ≈ 96.54), so
-    # the pre-fix engine skipped it and exited a bar later at the wrong price. The stop is
-    # decided on bar 2 and executes on bar 3 under the default ``next_open`` timing.
+    # the pre-fix engine skipped it and exited a bar later at the wrong price. A touched
+    # stop is a resting order, so it fills intra-bar on the bar that touches it (bar 2).
     assert fills[1].exit_reason == "atr_stop"
     assert abs(fills[1].price - 98.25) < 1e-6
     assert abs(closed[0].exit_price - 98.25) < 1e-6
-    assert fills[1].timestamp == int(md.timestamps.as_unit("ns").asi8[3])
-    assert closed[0].exit_timestamp == int(md.timestamps.as_unit("ns").asi8[3])
+    assert fills[1].timestamp == int(md.timestamps.as_unit("ns").asi8[2])
+    assert closed[0].exit_timestamp == int(md.timestamps.as_unit("ns").asi8[2])
 
 
 def test_atr_stop_fires_with_precomputed_array_aux() -> None:
@@ -392,9 +392,9 @@ def test_atr_stop_fires_with_precomputed_array_aux() -> None:
     assert fills[1].exit_reason == "atr_stop"
     assert abs(fills[1].price - 98.25) < 1e-6
     assert abs(closed[0].exit_price - 98.25) < 1e-6
-    # decided on bar 2 (the touch), executed on bar 3 under ``next_open``
-    assert fills[1].timestamp == int(md.timestamps.as_unit("ns").asi8[3])
-    assert closed[0].exit_timestamp == int(md.timestamps.as_unit("ns").asi8[3])
+    # a touched stop is a resting order: it fills intra-bar on the bar that touches it
+    assert fills[1].timestamp == int(md.timestamps.as_unit("ns").asi8[2])
+    assert closed[0].exit_timestamp == int(md.timestamps.as_unit("ns").asi8[2])
     assert state.open_position is None
 
 
@@ -1325,19 +1325,25 @@ def test_crypto_perp_partial_risk_exit_before_entry_fill_scales_out_and_keeps_re
     assert first.exit_reason == "take_profit", "and it must keep the real exit reason"
     assert abs(first.price - 105.0) < 1e-6, "filling at the target level"
 
-    # The timing is what makes this a real regression test: the target is swept on the bar
-    # after the entry, so the scale-out must book on that bar. Dropping it (the old
-    # behaviour) let it re-fire one bar later with the same reason and price, which is why
-    # a reason/price-only assertion is not enough to catch the bug.
-    hour = 3600 * 10**9
-    bar1 = opens[0].timestamp + hour
-    assert first.timestamp == bar1, "must book on the bar that swept the target"
+    # The timing is what makes this a real regression test: under next_open the entry
+    # fills at bar 1's open, so bar 1 is itself checkable and its high (106) sweeps the
+    # 105 target. The scale-out must book on that *same* bar. Dropping it (the old
+    # behaviour) let it re-fire one bar later with the same reason and price, which is
+    # why a reason/price-only assertion would not catch the bug.
+    assert first.timestamp == opens[0].timestamp, "must book on the bar that swept the target"
 
     assert abs(first.quantity - 0.5 * opens[0].quantity) < 1e-6, "half the position"
 
     # A scale-out leaves a live position, so the POSITION_CHANGE that follows it must
-    # report the *remainder*, not the old hardcoded flat 0.0.
-    after = events[events.index(first) + 1 :]
+    # report the *remainder*, not the old hardcoded flat 0.0. ``state.ledger.events``
+    # regroups same-bar events by type, so use the chronologically-ordered stream that
+    # ``step`` returns (entry fill, entry POSITION_CHANGE, scale-out fill, remainder).
+    stream_first = next(
+        e
+        for e in _events
+        if e.event_type == EventType.FILL and e.exit_reason == "take_profit"
+    )
+    after = _events[_events.index(stream_first) + 1 :]
     (change,) = [e for e in after if e.event_type == EventType.POSITION_CHANGE][:1]
     assert change.position_after > 0, "remainder must be reported, not flat"
     assert abs(change.position_after - 0.5 * opens[0].quantity) < 1e-6

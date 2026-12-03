@@ -37,10 +37,33 @@ sizing kinds are:
 | `all_in` | forbidden | Allocate available capital, reserving entry fees when applicable. |
 | `equal_weight` | forbidden | Divide capital across `n` positions; adapters currently run the single-instrument sizing path. |
 
-`SizeModel.leverage` scales exposure for margin-capable account configurations.
-Cash account overrides can force effective leverage to one. Adapters quantize
-orders to asset-class lot increments (flooring, never rounding up), so the final
-quantity may be lower than the raw sizing formula.
+`SizeModel.leverage` is the account's **buying power** multiplier for
+margin-capable account configurations: a position may commit at most
+`equity * leverage` of notional (plus entry fee). Cash account overrides force
+effective leverage to one. Adapters quantize orders to asset-class lot increments
+(flooring, never rounding up), so the final quantity may be lower than the raw
+sizing formula.
+
+The buying-power rule is applied identically by every engine (vectorbt,
+backtrader, nautilus) and by paper trading:
+
+- `all_in` / `fixed_fraction` / `equal_weight` spend the buying power — their
+  fraction is applied to `equity * leverage` (so `all_in` with `leverage=3`
+  commits 3x equity).
+- `volatility_target` sizes off **unleveraged equity** (`units = value * equity /
+  (price * vol)`); leverage is a *ceiling*, not a multiplier. It composes with the
+  account's buying power rather than compounding with it (`value/vol` turns of
+  equity, admitted only when `value/vol <= leverage`).
+- A request beyond the buying power — including a `volatility_target` whose
+  `value/vol` exceeds `leverage`, or a near-zero `vol` — raises a loud
+  `EngineError` on every engine. It is never silently clipped to available cash.
+
+> **Breaking change (0.7.5):** a leveraged `volatility_target`
+> (`leverage > 1`) used to compound the multiplier: exposure was
+> `(value / vol) * leverage`. It is now `value / vol`, capped by `leverage`.
+> Runs with `leverage == 1` and `value / vol <= 1` are unchanged; a `leverage == 1`
+> target that implies more than one turn of exposure now raises instead of sizing
+> beyond cash.
 
 `volatility_target` requires a named `aux_data` series via `SizeModel.vol`:
 
@@ -78,6 +101,12 @@ Every price-level exit has a `trigger`:
 
 `TimeExit` has no `trigger`; it fills at the bar close under the engine's
 execution-timing rules.
+
+A `"close"`-triggered exit is a *decision* at the bar close: it fills on the
+execution bar for that decision (the next bar's open under `next_open`, otherwise a
+bar close), identically on every engine. In particular, a close that crosses the
+level on the entry bar under `next_open` exits at the **next** bar's open — it is
+never booked back onto the entry bar's own close.
 
 ### Holding-period exits: bars or wall-clock duration
 

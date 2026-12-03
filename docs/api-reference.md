@@ -176,16 +176,22 @@ The immutable run contract.
 |---|---|
 | `fixed_fraction` | Allocate `value` fraction of capital to notional. |
 | `fixed_units` | Use exactly `value` units. |
-| `volatility_target` | Size to target portfolio volatility using `vol` series. |
-| `all_in` | Allocate available capital. |
-| `equal_weight` | Divide capital across `n` positions. |
+| `volatility_target` | Size to a target fraction of *unleveraged equity* using `vol`; capped by buying power. |
+| `all_in` | Allocate the full buying power (`equity * leverage`). |
+| `equal_weight` | Divide buying power across `n` positions. |
 
 | Parameter | Description |
 |---|---|
 | `kind` | Sizing kind string. |
 | `value` | Fraction or unit count. |
-| `leverage` | Exposure multiplier. |
+| `leverage` | Buying-power multiplier (`equity * leverage` is the max one entry may commit). |
 | `vol` | Name of volatility series in `aux_data`. |
+
+`size_with_capacity(SizeModel, *, equity, leverage, price, n=None, vol=None,
+cost_model=None)` applies this rule directly; `size_position` holds every kind to
+its `capacity` (default `capital`) and raises `ConfigError` when a sized request
+cannot be funded. A request beyond buying power surfaces as `EngineError` from
+every engine — never a silent clip.
 
 ### `ube.CostModel(commission=0.0, slippage=0.0, funding=0.0, borrow=0.0)`
 

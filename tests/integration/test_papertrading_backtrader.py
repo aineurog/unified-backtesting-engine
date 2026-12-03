@@ -1110,7 +1110,9 @@ def test_trailing_stop_activation_holds_static_stop() -> None:
     (plain,) = _run(TrailingStop(0.05))
     (activated,) = _run(TrailingStop(0.05, activation=0.05))
 
-    # Plain trails off bar 2's high (103 * 0.95 = 97.85); activation survives bar 2's
-    # 95.5 low with the static 95 stop and exits on bar 5 at 106 * 0.95 = 100.7.
-    assert (bar_of[int(plain.timestamp)], plain.price) == (3, pytest.approx(97.85))
-    assert (bar_of[int(activated.timestamp)], activated.price) == (5, pytest.approx(100.7))
+    # Plain trails off bar 2's high (103 * 0.95 = 97.85) and exits there; activation
+    # survives bar 2's 95.5 low with the static 95 stop and exits on bar 4 at 106 * 0.95
+    # = 100.7. Both fire on the touch bar like the vbt/nautilus engines (a risk exit is a
+    # resting order, not a next-bar market order).
+    assert (bar_of[int(plain.timestamp)], plain.price) == (2, pytest.approx(97.85))
+    assert (bar_of[int(activated.timestamp)], activated.price) == (4, pytest.approx(100.7))

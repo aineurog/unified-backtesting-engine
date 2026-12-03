@@ -20,6 +20,7 @@ import pandas as pd
 from ube.adapters.vectorbt_adapter.adapt_data import VbtSignalInputs
 from ube.core.data import MarketData
 from ube.core.errors import IncompatibleConfigError
+from ube.core.execution import ExecutionTiming, first_risk_check_bar
 from ube.core.risk.aux import (
     atr_from_aux,
     atr_series_for_exit,
@@ -40,8 +41,10 @@ from ube.core.risk.exits import (
     exit_level,
     exit_triggered,
     first_reached_exit,
+    level_in_force_at_open,
     open_precedence_exit,
     time_exit_mask_for_entries,
+    touched_fill_price,
 )
 from ube.core.signals import Signals
 
@@ -240,15 +243,27 @@ def _exits_fired_at(
     entry_bar: int,
     bar: int,
     aux_data: Mapping[str, Any] | None,
+    timing: ExecutionTiming = "same_close",
 ) -> list[tuple[str, float]]:
-    """The exits ``(reason, level-or-close)`` that fire on ``bar`` under the core rule (§4.7/§8).
+    """The exits ``(reason, level-or-price)`` that fire on ``bar`` under the core rule (§4.7/§8).
 
-    Shared by :func:`classify_exit_reason` (single-bar label) and
-    :func:`core_stop_override` (first-bar re-location) so the winner selection is the same
-    everywhere. :class:`TimeExit` has no price level, and a ``"close"``-triggered exit is
-    evaluated against the close — both fill at the bar close, so they rank on the close
-    price (mirroring the nautilus actor §9.4).
+    Shared by :func:`classify_exit_reason` (single-bar label), :func:`core_stop_override`
+    (first-bar re-location) and :func:`resolve_synthesized_exit` so the winner selection is
+    the same everywhere. ``bar`` is the **execution** bar:
+
+    * A level-form exit (``trigger="touched"``) fires on the bar whose high/low prints the
+      touch, priced at its level or the gapped open (:func:`touched_fill_price`).
+    * A ``trigger="close"`` price exit is decided at the close of ``bar`` under
+      ``same_close`` or ``bar - 1`` under the ``next_*`` timings, and fills at that timing's
+      execution price — ``open[bar]`` for ``next_open``, else ``close[bar]`` — matching the
+      backtrader strategy and nautilus actor (which evaluate these lines at
+      ``decision_idx = bar - offset``). Without this, a ``next_open`` scan reaching the
+      entry bar would book a close-trigger exit on the entry bar at its close, one bar
+      earlier than the reference engines.
+    * A :class:`TimeExit` mask already marks the execution bar its holding period expires
+      on (``time_exit_mask``), so it is tested at ``bar`` and fills at ``close[bar]``.
     """
+    decision_bar = bar if timing == "same_close" else bar - 1
     fired: list[tuple[str, float]] = []
     for exit in exits:
         series = (
@@ -256,7 +271,9 @@ def _exits_fired_at(
             if exit_atr_config(exit) is not None
             else None
         )
-        if not bool(
+        close_form = not isinstance(exit, TimeExit) and getattr(exit, "trigger", None) == "close"
+        trigger_bar = decision_bar if close_form else bar
+        if trigger_bar < 0 or not bool(
             exit_triggered(
                 exit,
                 market_data=data,
@@ -264,24 +281,42 @@ def _exits_fired_at(
                 entry_price=entry_price,
                 entry_bar=entry_bar,
                 atr_series=series,
-            )[bar]
+            )[trigger_bar]
         ):
             continue
         reason = _exit_reason_name(exit)
         if reason is None:
             continue
-        if isinstance(exit, TimeExit) or getattr(exit, "trigger", None) == "close":
+        if close_form:
+            level = (
+                float(data.open[bar])
+                if timing == "next_open"
+                else float(data.close[bar])
+            )
+        elif isinstance(exit, TimeExit):
             level = float(data.close[bar])
         else:
-            level = float(
-                exit_level(
-                    exit,
-                    market_data=data,
-                    side=side,
-                    entry_price=entry_price,
-                    entry_bar=entry_bar,
-                    atr_series=series,
-                )[bar]
+            lvl_arr = exit_level(
+                exit,
+                market_data=data,
+                side=side,
+                entry_price=entry_price,
+                entry_bar=entry_bar,
+                atr_series=series,
+            )
+            # A level the bar *opened* through fills at the open (a real resting order on a
+            # gap), not at the level; otherwise it is reached intra-bar and fills at the level.
+            # The gap test uses the level in force at the open (the prior bar's), so a
+            # path-dependent level that ratchets past this bar's open is not mistaken for a
+            # gap, and the position's first bar (nothing resting yet) cannot gap.
+            level = touched_fill_price(
+                side=side,
+                open_price=float(data.open[bar]),
+                level=float(lvl_arr[bar]),
+                target=reason == "take_profit",
+                prior_level=level_in_force_at_open(
+                    lvl_arr, bar=bar, entry_bar=entry_bar
+                ),
             )
         fired.append((reason, level))
     return fired
@@ -296,6 +331,7 @@ def classify_exit_reason(
     exit_bar: int,
     aux_data: Mapping[str, Any] | None,
     signals: Signals,
+    timing: ExecutionTiming = "same_close",
 ) -> str:
     """Label a closing fill using the core ``exit_triggered`` semantics (§4.6/§8).
 
@@ -311,7 +347,9 @@ def classify_exit_reason(
     # Among the exits that trigger on this bar, the one the bar *reached first* owns the
     # label (§4.7/§8) — nearest the bar's open, so a bar that ran through the target
     # before the stop is a take_profit, not a stop_loss.
-    fired = _exits_fired_at(exits, data, side, entry_price, entry_bar, exit_bar, aux_data)
+    fired = _exits_fired_at(
+        exits, data, side, entry_price, entry_bar, exit_bar, aux_data, timing=timing
+    )
 
     if fired:
         pick = first_reached_exit([lvl for _, lvl in fired], open_price=float(data.open[exit_bar]))
@@ -348,6 +386,7 @@ def core_stop_override(
     entry_bar: int,
     exit_bar: int,
     aux_data: Mapping[str, Any] | None,
+    timing: ExecutionTiming = "same_close",
 ) -> tuple[int, float, str] | None:
     """Re-locate a vectorbt stop fill to the core first-trigger ``(bar, level, reason)``.
 
@@ -362,18 +401,20 @@ def core_stop_override(
     core rule and returns that bar, the winning exit's fill price there (its own level for
     ``trigger="touched"``, the bar close for ``"close"``/``TimeExit`` — §9.4), and its
     reason. Bars strictly after ``exit_bar`` are ignored so a legitimate earlier
-    signal/time exit is never re-timed backwards. The scan starts **after** the entry bar
-    because the reference engines book a same-bar entry at the bar close and cannot exit
-    before the next bar — re-locating a stop onto the entry bar would manufacture a
-    same-bar close+open that backtrader/nautilus never produce (and corrupt the sized
-    pass). Returns ``None`` when no exit fires on or before ``exit_bar`` — vectorbt's own
+    signal/time exit is never re-timed backwards. The scan starts at
+    :func:`~ube.core.execution.first_risk_check_bar` — the entry bar itself under
+    ``next_open`` (the fill is at its open, so its range is checkable), else the bar after
+    it (a close-fill position did not exist while the entry bar's high/low printed).
+    Returns ``None`` when no exit fires on or before ``exit_bar`` — vectorbt's own
     bar/price stands.
     """
     n = data.n_bars
     if not (0 <= entry_bar < n) or not (0 <= exit_bar < n) or entry_bar > exit_bar:
         return None
-    for bar in range(entry_bar + 1, exit_bar + 1):
-        fired = _exits_fired_at(exits, data, side, entry_price, entry_bar, bar, aux_data)
+    for bar in range(first_risk_check_bar(entry_bar, timing), exit_bar + 1):
+        fired = _exits_fired_at(
+            exits, data, side, entry_price, entry_bar, bar, aux_data, timing=timing
+        )
         if not fired:
             continue
         # §4.7: a bar that sweeps several levels is ambiguous; the one nearest the open was
@@ -394,6 +435,7 @@ def core_stop_exit_window(
     exit_bar: int,
     aux_data: Mapping[str, Any] | None,
     signals: Signals | None = None,
+    timing: ExecutionTiming = "same_close",
 ) -> tuple[int, float, str] | None:
     """Re-time a vectorbt native-stop close that fired **before** the core rule would.
 
@@ -429,7 +471,9 @@ def core_stop_exit_window(
     if not (0 <= entry_bar < n) or not (0 <= exit_bar < n) or entry_bar > exit_bar:
         return None
     for bar in range(exit_bar + 1, n):
-        fired = _exits_fired_at(exits, data, side, entry_price, entry_bar, bar, aux_data)
+        fired = _exits_fired_at(
+            exits, data, side, entry_price, entry_bar, bar, aux_data, timing=timing
+        )
         if fired:
             pick = first_reached_exit([lvl for _, lvl in fired], open_price=float(data.open[bar]))
             reason, level = fired[0 if pick is None else pick]
@@ -506,16 +550,21 @@ def touched_levels_at(
         reason = _exit_reason_name(exit)
         if reason is None:
             continue
-        level = float(
-            exit_level(
-                exit,
-                market_data=data,
-                side=side,
-                entry_price=entry_price,
-                entry_bar=entry_bar,
-                atr_series=series,
-            )[bar]
+        lvl_arr = exit_level(
+            exit,
+            market_data=data,
+            side=side,
+            entry_price=entry_price,
+            entry_bar=entry_bar,
+            atr_series=series,
         )
+        # Open precedence asks whether the *open* was already through a resting level, so
+        # the crossing test uses the level in force at the open (the prior bar's). A
+        # path-dependent level that ratcheted past this bar's open is not a gap; and with
+        # nothing resting yet (the position's first bar) the open cannot have gapped.
+        level = level_in_force_at_open(lvl_arr, bar=bar, entry_bar=entry_bar)
+        if level is None:
+            continue
         out.append(TouchedLevel(reason, level, reason == "take_profit"))
     return out
 
@@ -574,16 +623,17 @@ def resolve_synthesized_exit(
     entry_bar: int,
     aux_data: Mapping[str, Any] | None,
     allow_short: bool,
+    timing: ExecutionTiming = "same_close",
 ) -> tuple[int, float, str, int] | None:
     """Exit of a reversal leg vectorbt dropped, scanning forward from ``entry_bar``.
 
     The leg enters at the open of ``entry_bar`` (the bar vectorbt refused to reverse on)
     and is held by the reference engines until the first closing signal or first touched
-    risk exit on a later bar — whichever comes first, starting at ``entry_bar+1`` (an
-    entry cannot exit before the next bar, matching :func:`core_stop_override`). On a
-    closing-signal bar the shared open-precedence rule prices the fill at the open
-    (gapped risk reason, else ``"signal"``); on a level-only bar the winning level is
-    booked (same :func:`first_reached_exit` pick as :func:`core_stop_override`).
+    risk exit at or after :func:`~ube.core.execution.first_risk_check_bar` — for the
+    ``next_open`` synthesis this is ``entry_bar`` itself. On a closing-signal bar the
+    shared open-precedence rule prices the fill at the open (gapped risk reason, else
+    ``"signal"``); on a level-only bar the winning level's realistic fill price is booked
+    (same :func:`first_reached_exit` pick as :func:`core_stop_override`).
 
     Returns ``(bar, price, reason, reopen_side)`` or ``None`` when the leg is still held
     at the end of the run.
@@ -591,7 +641,7 @@ def resolve_synthesized_exit(
     n = data.n_bars
     if not (0 <= entry_bar < n):
         return None
-    for bar in range(entry_bar + 1, n):
+    for bar in range(first_risk_check_bar(entry_bar, timing), n):
         closes, reopen = signal_closes_and_reopens(exec_signals, side, bar, allow_short)
         if closes:
             touched = touched_levels_at(
@@ -613,7 +663,9 @@ def resolve_synthesized_exit(
                 continue
             reason, price = resolved
             return bar, float(price), reason, reopen
-        fired = _exits_fired_at(exits, data, side, entry_price, entry_bar, bar, aux_data)
+        fired = _exits_fired_at(
+            exits, data, side, entry_price, entry_bar, bar, aux_data, timing=timing
+        )
         if fired:
             pick = first_reached_exit(
                 [lvl for _, lvl in fired], open_price=float(data.open[bar])

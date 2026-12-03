@@ -7,7 +7,8 @@ sizing kinds (§6.3):
 - ``fixed_fraction``   — allocate ``value`` fraction of capital
   (position notional = ``value * capital``).
 - ``fixed_units``      — buy exactly ``value`` units.
-- ``volatility_target``— size so position volatility = ``value`` fraction of portfolio.
+- ``volatility_target``— size so position volatility = ``value`` fraction of *unleveraged
+  equity* (the exposure is then capped by the account's buying power, §6.3).
 - ``all_in``           — 100% of capital per position (units = ``capital / price``).
 - ``equal_weight``     — split capital equally across ``n`` positions (portfolio).
 
@@ -38,6 +39,7 @@ __all__ = [
     "SIZE_KINDS",
     "SizeModel",
     "size_position",
+    "size_with_capacity",
     "fixed_fraction_size",
     "fixed_units_size",
     "volatility_target_size",
@@ -134,11 +136,12 @@ class SizeModel:
                 raise ConfigError(
                     f"SizeModel.vol must be a non-empty aux_data name; got {self.vol!r}"
                 )
-        # Leverage is an *exposure* multiplier (§3.2 single source of truth): it
-        # scales the allocated notional the same way the reference nautilus_trader
-        # strategy does (``leveraged_capital = capital * leverage``). The adapter
-        # derives the venue's margin capacity from it so the larger position is
-        # accepted; cash accounts ignore it (force 1.0 in the adapter).
+        # Leverage is the account's *buying-power* multiplier (§3.2 single source of
+        # truth): the most notional one entry may commit is ``equity * leverage``.
+        # Allocation sizers spend it as an exposure multiplier on allocated capital;
+        # ``volatility_target`` budgets off unleveraged equity and is merely *capped* by
+        # it (see :func:`size_with_capacity`). The adapter derives the venue's margin
+        # capacity from it; cash accounts ignore it (force 1.0 in the adapter).
         object.__setattr__(self, "leverage", _validate_leverage(self.leverage))
 
 
@@ -324,14 +327,23 @@ def size_position(
     n: int | None = None,
     vol: ArrayLike | None = None,
     cost_model: CostModel | None = None,
+    capacity: ArrayLike | None = None,
 ) -> np.ndarray:
     """Dispatch a :class:`SizeModel` (or a bare ``kind``) to its sizer (§6.3).
 
     ``kind_or_model`` is either a :class:`SizeModel`, or a bare :data:`SizeKind` string
     (valid only for value-free kinds — ``all_in`` / ``equal_weight``). ``n`` is required
     for ``equal_weight``; ``vol`` is required for ``volatility_target``. ``cost_model``
-    (optional) lets the fee-aware sizers reserve the entry fee and enables the in-core
-    affordability guard (§7.1). Returns units as a float64 array (0-d for scalar inputs).
+    (optional) lets the fee-aware sizers reserve the entry fee. Returns units as a
+    float64 array (0-d for scalar inputs).
+
+    ``capacity`` is the maximum entry outlay (notional + fees) the account can fund —
+    its *buying power*. It defaults to ``capital`` (the legacy single-pool behaviour, so
+    a bare ``size_position`` call still holds every kind to the capital it is given).
+    Every kind is checked against ``capacity``: a request that cannot be funded raises a
+    :class:`~ube.core.errors.ConfigError` — it is never silently clipped (§7.1). This is
+    why ``volatility_target`` is no longer exempt: its implied leverage is allowed only
+    up to ``capacity`` (see :func:`size_with_capacity` for the account-level rule).
     """
     model = (
         kind_or_model
@@ -358,10 +370,52 @@ def size_position(
             raise ConfigError("equal_weight sizing requires n")
         units = equal_weight_size(capital, price, n, cost_model)
 
-    # The affordability guard protects the capital-targeting sizers (all_in / equal_weight /
-    # fixed_fraction), which must land on capital within the fee tolerance. ``volatility_target``
-    # intentionally sizes beyond capital (a volatility budget with implied leverage), so it is
-    # exempt — holding it to a notional ≤ capital would defeat the sizer (§6.3).
-    if model.kind != "volatility_target":
-        _check_affordable(capital, price, units, cost_model)
+    _check_affordable(capital if capacity is None else capacity, price, units, cost_model)
     return units
+
+
+def size_with_capacity(
+    sizing: SizeModel,
+    *,
+    equity: float,
+    leverage: float,
+    price: float,
+    n: int | None = None,
+    vol: float | None = None,
+    cost_model: CostModel | None = None,
+) -> float:
+    """Size one entry under the account buying-power rule (single source of truth, §6.3).
+
+    The account holds ``equity`` (unleveraged, settlement currency) and is granted a
+    ``leverage`` multiplier, so its **buying power** is ``capacity = equity * leverage``
+    — the most notional (plus entry fee) one entry may commit. Every engine calls this
+    (not the raw sizers) so the rule is identical across vectorbt / backtrader / nautilus
+    and paper:
+
+    * Allocation sizers (``all_in`` / ``fixed_fraction`` / ``equal_weight``) treat
+      leverage as an **exposure multiplier on allocated capital**: they size off
+      ``capacity`` (so ``all_in`` with ``leverage=3`` commits 3x equity).
+    * ``volatility_target`` sizes off **unleveraged equity** — its volatility budget is a
+      fraction of true equity, *not* of buying power — and is then held to ``capacity``:
+      a target/vol ratio implying more than ``leverage`` turns of exposure is a loud
+      ``ConfigError`` (never a silent clip). This removes the old double-count where a
+      leveraged vol target compounded the multiplier (``target/vol * leverage``).
+
+    Returns the requested units as a plain float; the caller is responsible for flooring
+    to the venue lot grid and for any final fill-vs-request verification.
+    """
+    eq = float(equity)
+    lev = float(leverage)
+    capacity = eq * lev
+    # Allocation kinds deploy buying power; volatility_target budgets off true equity.
+    capital = eq if sizing.kind == "volatility_target" else capacity
+    units = size_position(
+        sizing,
+        capital=capital,
+        price=price,
+        n=n,
+        vol=vol,
+        cost_model=cost_model,
+        capacity=capacity,
+    )
+    return float(np.asarray(units).ravel()[0])

@@ -42,6 +42,7 @@ __all__ = [
     "decision_index",
     "execution_index",
     "execution_price",
+    "first_risk_check_bar",
     "is_valid_execution_timing",
     "shift_signals",
     "validate_execution_timing",
@@ -107,6 +108,18 @@ def execution_price(
     if timing == "next_open":
         return float(data.open[idx])
     return float(data.close[idx])
+
+
+def first_risk_check_bar(entry_bar: int, timing: ExecutionTiming) -> int:
+    """First bar on which intrabar price action can affect an open position.
+
+    A position that fills at the **close** of ``entry_bar`` (``same_close`` /
+    ``next_close``) did not exist while that bar's high/low printed, so the first bar it
+    can be stopped or taken profit on is ``entry_bar + 1``. Under ``next_open`` the fill
+    happens at the bar's **open**, so the entry bar itself is checkable.
+    """
+    validate_execution_timing(timing)
+    return entry_bar if timing == "next_open" else entry_bar + 1
 
 
 def shift_signals(signals: Signals, timing: ExecutionTiming) -> Signals:

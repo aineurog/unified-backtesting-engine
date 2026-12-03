@@ -113,15 +113,19 @@ from ube.core.risk.exits import (
     TrailingStop,
     exit_atr_config,
     exit_level,
+    first_reached_exit,
+    level_crossed_at_open,
+    level_in_force_at_open,
     open_precedence_exit,
     scale_out_plan,
+    touched_fill_price,
 )
 from ube.core.risk.sizing import (
     SizeModel,
     _check_affordable,
     _entry_fee_rate,
     floor_to_step,
-    size_position,
+    size_with_capacity,
 )
 
 __all__ = [
@@ -282,6 +286,15 @@ class UbeActor(Strategy):  # type: ignore[misc]
         self.order_submitted: dict[str, tuple[int, int, float]] = {}
         #: Set to a message if a market order was rejected (insufficient funds, §4.5).
         self.market_rejection: str | None = None
+        #: client_order_id -> realistic fill price override (read by the adapter fold).
+        #: A resting stop/target that a bar gaps through fills at that bar's **open**, not
+        #: at its trigger level — and an entry-bar exit fires at the touched level / gap
+        #: open. The venue books the trigger on a gap, so the fold consults this map
+        #: (``touched_fill_price`` is the single source of truth for the price).
+        self.fill_prices: dict[str, float] = {}
+        #: The most recent ``on_bar`` index — lets the gap-pricing fill hook resolve which
+        #: bar an intra-bar venue fill belongs to when its own timestamp is bar-aligned.
+        self._current_idx: int = -1
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -295,6 +308,7 @@ class UbeActor(Strategy):  # type: ignore[misc]
         if self.market_rejection is not None:
             raise EngineError(f"market order rejected by the venue: {self.market_rejection}")
         idx = self._index_for(bar)
+        self._current_idx = idx
         self._bar_count += 1
 
         # Under next_open a closing/reversal signal pre-empts an intra-bar touched exit
@@ -330,15 +344,17 @@ class UbeActor(Strategy):  # type: ignore[misc]
         self._maybe_arm_open_preemption(idx)
 
     def on_order_filled(self, event: OrderFilled) -> None:
-        reason = self._fill_reasons.get(str(event.client_order_id))
+        cid = str(event.client_order_id)
+        reason = self._fill_reasons.get(cid)
         if reason is None:
             return
         # Every exit-ordered fill is stamped (§4.6): a scale-out partial and the
         # final closing fill both carry the reason. The fold's last-reason-wins rule
         # keeps the round-trip attribution on the closing fill (ledger._process_fill).
-        self.exit_reasons[str(event.client_order_id)] = reason
+        self.exit_reasons[cid] = reason
         if event.position_id is not None:
             self.position_reasons[str(event.position_id)] = reason
+        self._record_gap_fill_price(cid, event.client_order_id, int(event.ts_event))
 
     def on_order_rejected(self, event: OrderRejected) -> None:
         order = self.cache.order(client_order_id=event.client_order_id)
@@ -353,6 +369,46 @@ class UbeActor(Strategy):  # type: ignore[misc]
             self.log.warning(
                 f"UbeActor non-market order rejected (tolerated): {event.client_order_id}"
             )
+
+    def _record_gap_fill_price(self, cid: str, client_order_id: Any, ts_event: int) -> None:
+        """Price a gapped stop/target fill at the bar's open (§8 realism).
+
+        A resting exit that a bar **gaps through** fills at that bar's open, not at its
+        trigger level — but the venue books the trigger (``last_px``). Override only the
+        gap case: a normal intra-bar touch keeps the venue's fill (its level, possibly
+        split across venue partials) so non-gap fills do not regress. ``touched_fill_price``
+        (via :func:`level_crossed_at_open`) is the single source of truth for the price.
+        """
+        if self._book is None:
+            return
+        live = self._book.live.get(cid)
+        if live is None:
+            return  # not a live touched exit (an entry, or an entry-bar close already priced)
+        idx = self._ts_to_index.get(ts_event)
+        if idx is None or not (0 <= idx < self._market_data.n_bars):
+            return
+        order = self.cache.order(client_order_id=client_order_id)
+        if order is None:
+            return
+        px = order.price if live.limit else order.trigger_price
+        if px is None:
+            return
+        level = float(px.as_double())
+        # The exit order is SELL for a long position and BUY for a short one.
+        side = 1 if order.side == OrderSide.SELL else -1
+        open_price = float(self._market_data.open[idx])
+        # Test the level that was resting at this bar's open (the prior bar's), not a
+        # path-dependent level that has since ratcheted past the open — that ratchet is not
+        # a gap. Fall back to the order's own trigger only when no level array is tracked.
+        prior = (
+            level_in_force_at_open(live.levels, bar=idx, entry_bar=self._book.entry_bar)
+            if live.levels is not None
+            else level
+        )
+        if prior is not None and level_crossed_at_open(
+            side=side, open_price=open_price, level=prior, target=live.limit
+        ):
+            self.fill_prices[cid] = open_price
 
     # -- entries + signal exits (requirements §6) ------------------------
 
@@ -562,23 +618,20 @@ class UbeActor(Strategy):  # type: ignore[misc]
             return None
         account = self.cache.account_for_venue(self.instrument_id.venue)
         balance = float(account.balance_total().as_double())
-        # Apply the sizing leverage as an exposure multiplier on the allocated
-        # capital, mirroring the reference nautilus_trader quantity formula
-        # (``leveraged_capital = capital * leverage`` -> ``qty = notional / price``).
+        # Shared buying-power rule (§6.3): allocation sizers spend
+        # ``balance * leverage``; volatility_target budgets off the unleveraged balance and
+        # is capped by that buying power (a request beyond it raises, never clips).
         leveraged_balance = balance * self._leverage
         vol = self._vol[idx] if self._vol is not None else None
-        units = np.asarray(
-            size_position(
-                self._sizing,
-                capital=leveraged_balance,
-                price=price,
-                n=1,
-                vol=vol,
-                cost_model=self._cost_model,
-            ),
-            dtype=np.float64,
+        raw = size_with_capacity(
+            self._sizing,
+            equity=balance,
+            leverage=self._leverage,
+            price=price,
+            n=1,
+            vol=vol,
+            cost_model=self._cost_model,
         )
-        raw = float(units.ravel()[0])
         # §7.1: for the FEE-AWARE all_in / equal_weight sizers the lot-grid conversion
         # must floor (never round up): make_qty quantizes to the instrument's size
         # precision and an up-rounded quantity can exceed the size the affordability
@@ -681,6 +734,11 @@ class UbeActor(Strategy):  # type: ignore[misc]
             live={},
             close_exits=[],
         )
+        actor_cfg = cast(UbeActorConfig, self.config)
+        # Full-close touched exits the *entry bar* already reached (next_open only — the
+        # position fills at this bar's open, so its later high/low can touch a level before
+        # Nautilus activates resting orders). Collected here, fired after the book is set.
+        entry_candidates: list[tuple[str, float, float]] = []
         for j, cfg in enumerate(self._exits):
             reason = _EXIT_REASONS[type(cfg)]
             fraction = float(plan.fractions[j])
@@ -696,6 +754,30 @@ class UbeActor(Strategy):  # type: ignore[misc]
                 atr_series=self._resolve_exit_atr(cfg),
             )
             exit_side = OrderSide.SELL if side > 0 else OrderSide.BUY
+            is_tp = isinstance(cfg, (TakeProfit, ATRTakeProfit, RiskRewardTP))
+            if (
+                actor_cfg.fill_at_open
+                and fraction >= 1.0 - 1e-12
+                and bool(plan.triggered[j][entry_bar])
+            ):
+                lvl = float(levels[entry_bar])
+                if math.isfinite(lvl) and lvl > 0.0:
+                    entry_candidates.append(
+                        (
+                            reason,
+                            lvl,
+                            touched_fill_price(
+                                side=side,
+                                open_price=float(self._market_data.open[entry_bar]),
+                                level=lvl,
+                                target=is_tp,
+                                # The entry bar: nothing was resting at its open, so a
+                                # path-dependent level that ratcheted past the open fills
+                                # at the level, not the open.
+                                prior_level=None,
+                            ),
+                        )
+                    )
             if isinstance(cfg, (TakeProfit, ATRTakeProfit, RiskRewardTP)):
                 target = float(levels[entry_bar])
                 oqty = self._scaled_quantity(size, fraction)
@@ -737,6 +819,42 @@ class UbeActor(Strategy):  # type: ignore[misc]
                     order=order, reason=reason, fraction=1.0, levels=levels
                 )
         self._book = book
+        if entry_candidates:
+            self._fire_entry_bar_exit(entry_candidates, side, entry_bar, size, entry_bar_ts)
+
+    def _fire_entry_bar_exit(
+        self,
+        candidates: list[tuple[str, float, float]],
+        side: int,
+        entry_bar: int,
+        size: Quantity,
+        ts: int,
+    ) -> None:
+        """Close on the entry bar under ``next_open`` (§8 realism).
+
+        Under ``next_open`` the position fills at the entry bar's open, so that bar's
+        high/low can already reach a full-close stop/target — yet Nautilus only activates
+        resting orders from the *next* bar. Submit the close now: the BUY entry and this
+        reduce-only close both fill at the bar's close (the adapter sets it equal to the
+        real open), and ``touched_fill_price`` prices the exit (gap → open, else the level).
+        The winner is the level nearest the open (``first_reached_exit``); a partial
+        scale-out is left to native matching.
+        """
+        open_price = float(self._market_data.open[entry_bar])
+        pick = first_reached_exit([c[1] for c in candidates], open_price=open_price)
+        reason, _lvl, price = candidates[0 if pick is None else pick]
+        # Drop the just-submitted native exits so they cannot fill against a later position.
+        self._cancel_live_exits()
+        exit_side = OrderSide.SELL if side > 0 else OrderSide.BUY
+        order = self.order_factory.market(
+            self.instrument_id, exit_side, size, reduce_only=True
+        )
+        self.submit_order(order)
+        self._record_order(order, ts)
+        cid = str(order.client_order_id)
+        self._fill_reasons[cid] = reason
+        self.fill_prices[cid] = price
+        self._book = None
 
     def _close_exit_fired(self, idx: int) -> tuple[str, float] | None:
         """§8 close-time risk exits (evaluated at the bar close, in configured order).

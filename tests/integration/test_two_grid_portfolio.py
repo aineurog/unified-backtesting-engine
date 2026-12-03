@@ -114,10 +114,12 @@ def _top_level_signals(n: int) -> dict[str, object]:
     return {symbol: from_target(values) for symbol in ("BTC-USDT", "ETH-USDT")}
 
 
-def _coarsened(k: int = 4, n_coarse: int = 10):
+def _coarsened(
+    k: int = 4, n_coarse: int = 10, seed_btc: int = 5, seed_eth: int = 7
+):
     """Two fine legs aggregated to a shared coarse signal grid, with an all-in signal."""
-    fine_btc = synthetic_bars("crypto_perp", seed=5, n_bars=n_coarse * k, freq="1h")
-    fine_eth = synthetic_bars("crypto_perp", seed=7, n_bars=n_coarse * k, freq="1h")
+    fine_btc = synthetic_bars("crypto_perp", seed=seed_btc, n_bars=n_coarse * k, freq="1h")
+    fine_eth = synthetic_bars("crypto_perp", seed=seed_eth, n_bars=n_coarse * k, freq="1h")
     coarse = {
         "BTC-USDT": _coarsen(fine_btc, k),
         "ETH-USDT": _coarsen(fine_eth, k),
@@ -171,7 +173,9 @@ def test_fine_equals_coarse_portfolio_is_identical(engine, tmp_path):
 
 @pytest.mark.parametrize("engine", ["vectorbt", "backtrader"])
 def test_trailing_stop_resolves_on_a_fine_bar_per_leg(engine, tmp_path):
-    fine, coarse, signals = _coarsened()
+    # Seeds 6 / 23 (see test_two_grid._coarsened): each leg's entry fine bar stays inside
+    # the 1% trail, so each stop resolves on a later fine bar — not the shared coarse one.
+    fine, coarse, signals = _coarsened(seed_btc=6, seed_eth=23)
     cfg = _config(
         engine,
         execution_timing="next_open",
