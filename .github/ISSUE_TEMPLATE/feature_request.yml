@@ -1,0 +1,70 @@
+name: Feature request
+description: Suggest a capability or an API change.
+title: "[feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        UBE standardizes the contract *around* existing engines rather than replacing
+        them. Proposals that keep engine-native behaviour intact are the easiest to
+        accept. Please describe the problem before the solution.
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Preflight
+      options:
+        - label: I searched existing issues and the documentation.
+          required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you unable to do today, and why does it matter?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: The API or behaviour you would like. Include a code sketch if useful.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you tried, and other designs you rejected.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Data / MarketData
+        - Signals
+        - Risk / sizing / exits
+        - Costs / funding
+        - Portfolios
+        - Two-timeframe execution
+        - Paper trading
+        - Statistics
+        - Results / ledger
+        - Engine adapter
+        - Documentation
+        - Packaging / tooling
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+    validations:
+      required: false

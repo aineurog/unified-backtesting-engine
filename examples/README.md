@@ -11,6 +11,8 @@ python examples/03_engine_comparison.py
 python examples/04_risk_and_costs.py
 python examples/05_paper_trading.py
 python examples/06_results_and_ledger.py
+python examples/07_portfolio_backtest.py
+python examples/08_portfolio_paper_trading.py
 ```
 
 ## Included coverage
@@ -21,3 +23,6 @@ python examples/06_results_and_ledger.py
 - Both ATR modes: precomputed aux data and engine-computed ATR from the bars
 - Paper trading through `step`, `run`, and `run_auto`
 - Result inspection via trade tables, ledger output, and equity curves
+- Shared-capital portfolios with `EqualWeight` / `FixedWeight`, in backtests and
+  paper sessions
+- Two-timeframe execution with `execution_data` (where the example exercises it)

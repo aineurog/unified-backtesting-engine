@@ -4,22 +4,34 @@ build-backend = "hatchling.build"
 
 [project]
 name = "unified-backtesting-engine"
-version = "0.7.5"
-description = "A unified interface and output across backtesting engines (vectorbt, backtrader, NautilusTrader)."
+version = "0.7.6"
+description = "One contract, one ledger, every engine: a unified interface and canonical result across VectorBT, Backtrader, and NautilusTrader."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
-keywords = ["backtesting", "quant", "trading", "vectorbt", "backtrader", "nautilus"]
+keywords = [
+    "backtesting",
+    "quantitative-finance",
+    "trading",
+    "algorithmic-trading",
+    "vectorbt",
+    "backtrader",
+    "nautilus-trader",
+    "portfolio",
+]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Intended Audience :: Developers",
     "Intended Audience :: Financial and Insurance Industry",
     "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Office/Business :: Financial :: Investment",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
 ]
 dependencies = [
     "pandas>=2.0",
@@ -31,6 +43,13 @@ dependencies = [
     "stratstat>=0.2.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/aineurog/unified-backtesting-engine"
+Documentation = "https://unified-backtesting-engine.readthedocs.io/"
+Repository = "https://github.com/aineurog/unified-backtesting-engine"
+Issues = "https://github.com/aineurog/unified-backtesting-engine/issues"
+Changelog = "https://github.com/aineurog/unified-backtesting-engine/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 # vectorbt registers its plotly theme at import. Up to 1.0.0 that template still names
 # `scattermapbox`, which plotly 7 removed, so importing vectorbt crashes. vectorbt 1.1+
@@ -41,7 +60,7 @@ vectorbt = ["vectorbt", "plotly<7"]
 backtrader = ["backtrader"]
 nautilus = ["nautilus-trader"]
 all = ["vectorbt", "plotly<7", "backtrader", "nautilus-trader"]
-docs = ["mkdocs"]
+docs = ["mkdocs", "mkdocs-material", "mkdocstrings[python]"]
 dev = [
     "pytest",
     "pytest-cov",

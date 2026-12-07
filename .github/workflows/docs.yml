@@ -3,6 +3,7 @@ name: Docs
 on:
   push:
     branches: [main]
+  pull_request:
 
 jobs:
   build:
@@ -11,8 +12,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: Install mkdocs
-        run: pip install mkdocs
-      - name: Build docs
-        run: mkdocs build
+          python-version: "3.12"
+      - name: Install documentation dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[docs]"
+      # Read the Docs performs the actual deployment from .readthedocs.yaml.
+      # This job keeps the site buildable and warning-free on every change.
+      - name: Build docs (strict)
+        run: mkdocs build --strict

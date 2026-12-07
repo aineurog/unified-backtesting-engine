@@ -5,6 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.7.6] - 2026-12-07
+
+### Changed
+
+- Packaging and documentation: the README is now a PyPI-ready landing page, and the
+  documentation site is built with MkDocs Material + mkdocstrings and deployed on
+  Read the Docs. `[project.urls]` is populated (homepage, documentation, repository,
+  issues, changelog) and the `docs` extra installs the site toolchain. No library
+  runtime behaviour changed.
+
+### Fixed
+
+- Documentation and examples now match the shipped API: corrected
+  `BacktestResult.from_ledger`, `PaperState.save` / `load` / `trade_table`, the
+  `start_from_ns` paper arguments, `BacktestConfig.portfolio`, and the multi-asset
+  portfolio tutorial. README and tutorial quickstarts build `MarketData` explicitly
+  before `ube.run`, since `run` standardizes a DataFrame with its index.
+
+## [0.7.5] - 2026-12-03
+
+### Changed
+
+- Risk exits now share one physical rule across vectorbt, backtrader, nautilus and
+  paper: a position is checkable from `first_risk_check_bar` (the entry bar under
+  `next_open`, otherwise the next bar), a level gapped at the open fills at the open
+  (`touched_fill_price`), and a `trigger="close"` exit is a decision filled at its
+  execution bar's price. Paper nautilus prices a stranded risk exit at the execution
+  bar rather than a later entry-fill close.
+- **Breaking:** sizing treats leverage as account buying power. Allocation sizers
+  spend `equity * leverage`, `volatility_target` budgets off unleveraged equity and is
+  capped by buying power, and any unfundable request raises instead of silently
+  clipping (vectorbt funds the sized path and verifies fills). Leveraged
+  `volatility_target` no longer compounds.
+
+## [0.7.3] - 2026-12-03
+
+### Fixed
+
+- vectorbt: under `execution_timing="next_open"`, a same-bar reversal on a bar that
+  also touched the open position's stop now resolves through the shared
+  `open_precedence_exit` rule. The signal (or a gap through a level) fills at the open,
+  the close is repriced, and the dropped opposite leg is synthesised at the same open,
+  so the engine no longer sits flat for the rest of the run. `next_close` and
+  `same_close` keep the native stop-first model.
+
+## [0.7.2] - 2026-12-03
+
+### Fixed
+
+- nautilus backtest and paper: under `next_open`, a closing/reversal signal fills at
+  the execution bar's open, which precedes any intrabar price. A shared core rule
+  (`open_precedence_exit` / `TouchedLevel`) makes the open-signal pre-empt a touched
+  exit, except when the open gaps through a level, which then fires at the open price
+  with its risk reason. vectorbt keeps its conservative stop-first model (documented
+  divergence); backtrader already exits at the open and only differs on the gap label.
+
+## [0.7.1] - 2026-12-02
+
+### Fixed
+
+- nautilus paper: a touched stop/target fills intrabar in the backtest, so a same-bar
+  reversal still opens there. The paper backend queued the exit and returned before
+  signal handling, dropping the reversal; it now carries the opposite side on the exit
+  decision and opens it after the level close. Scoped to touched exits; close and
+  `TimeExit` exits keep dropping the signal, matching the backtest actor.
+
 ## [0.7.0] - 2026-12-01
 
 ### Added

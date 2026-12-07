@@ -27,8 +27,9 @@ Other constructors mirror the input shapes: `from_dataframe`, `from_dict`,
 auto-detecting `standardize`. `to_dataframe()` and `head(n)` round out the
 container. With `timestamp_col=None`, `from_dataframe` uses the DataFrame index —
 so a frame with a `timestamp` column *and* a default `RangeIndex` must set
-`timestamp_col="timestamp"`, or be run through `ube.run()` which standardizes by
-position. All timestamps must be timezone-aware.
+`timestamp_col="timestamp"` before it is passed to `ube.run()`; `run` standardizes
+with the frame index and raises `DataShapeError` on a non-datetime index. All
+timestamps must be timezone-aware.
 
 ## Signal Formats
 

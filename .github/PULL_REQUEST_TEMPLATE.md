@@ -1,9 +1,24 @@
+## Summary
+
+<!-- What changed, and why? Link the issue it closes, e.g. "Closes #123". -->
+
+## Type of change
+
+- [ ] Bug fix
+- [ ] New feature
+- [ ] Breaking change
+- [ ] Documentation / tooling only
+
 ## Checklist
 
 - [ ] Tests pass locally (`pytest`)
-- [ ] Documentation updated if needed
-- [ ] Changelog entry added under "Unreleased"
+- [ ] New behaviour is covered by a focused test
+- [ ] Shared semantics were run through the parity suite, with any deliberate
+      engine-specific difference explained
+- [ ] Docs updated if user-facing behaviour changed
+- [ ] `mkdocs build --strict` passes if docs changed
+- [ ] A `CHANGELOG.md` entry was added under `Unreleased`
 
-## Description
+## Test plan
 
-<!-- What does this change and why? -->
+<!-- How did you verify this? Include commands and the scenarios you exercised. -->

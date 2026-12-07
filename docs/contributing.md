@@ -14,6 +14,8 @@ core modules import optional engine packages.
   backend.
 - Add a `CHANGELOG.md` entry under `Unreleased` for user-visible changes.
 - Run `pytest` and relevant lint/type checks before opening a pull request.
+- If you touch docs, run `mkdocs build --strict` so broken links and stale
+  directives fail locally.
 
 ## Adding an Adapter
 

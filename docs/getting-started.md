@@ -3,13 +3,19 @@
 UBE is pre-release software. Python 3.11 or newer is required. Install the core
 package and only the engine you plan to run:
 
-```powershell
-python -m pip install -e ".[backtrader]"
+```bash
+pip install "unified-backtesting-engine[backtrader]"
 ```
 
 Choose `[vectorbt]`, `[nautilus]`, or `[all]` instead as needed. Add `[dev]` for
 the test and lint tools. The core package does not force-install any backtesting
 engine.
+
+Working from a source checkout instead? Install the editable extras:
+
+```bash
+pip install -e ".[backtrader,dev,docs]"
+```
 
 ## First Backtest
 
@@ -33,6 +39,8 @@ bars = pd.DataFrame(
     }
 )
 
+market_data = ube.MarketData.from_dataframe(bars, timestamp_col="timestamp")
+
 instrument = ube.Instrument(
     symbol="DEMO",
     asset_class="stocks",
@@ -44,7 +52,7 @@ config = ube.BacktestConfig(
     risk=ube.RiskConfig(sizing=ube.SizeModel(kind="fixed_units", value=1)),
 )
 signals = ube.from_target(np.array([0, 1, 1, 0, 0]))
-result = ube.run(bars, signals, config)
+result = ube.run(market_data, signals, config)
 
 print(result.trade_table)
 print(result.equity_curve.equity[-1])

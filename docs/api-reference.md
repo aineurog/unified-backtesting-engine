@@ -125,7 +125,7 @@ Four boolean arrays, one element per bar. `False` = no action.
 
 ## Configuration
 
-### `ube.BacktestConfig(instrument, cost_model=None, risk=..., signal=..., benchmark=..., engine='auto', engine_overrides=None, date_range=None, base_currency=None, warmup_bars=0, compute_stats=True)`
+### `ube.BacktestConfig(instrument, cost_model=None, risk=..., signal=..., benchmark=..., execution_timing='next_open', engine='auto', engine_overrides=None, date_range=None, base_currency=None, warmup_bars=0, portfolio=None, compute_stats=True)`
 
 The immutable run contract.
 
@@ -136,11 +136,13 @@ The immutable run contract.
 | `risk` | `RiskConfig` | Sizing model + ordered exits. |
 | `signal` | `SignalConfig` | Opposite-signal policy. |
 | `benchmark` | `BenchmarkConfig` | Benchmark for comparison. |
+| `execution_timing` | `str` | `'next_open'` (default), `'next_close'`, or `'same_close'`. |
 | `engine` | `str` | `'auto'` or a registered name. |
 | `engine_overrides` | `Mapping \| None` | Adapter-specific settings. |
 | `date_range` | `tuple \| None` | Inclusive `(start, end)` bounds. |
-| `base_currency` | `str \| None` | Required for portfolio runs. |
+| `base_currency` | `str \| None` | Required for portfolio runs; must match `portfolio.base_currency`. |
 | `warmup_bars` | `int` | Leading bars excluded from result views. |
+| `portfolio` | `PortfolioConfig \| None` | Enables the shared-capital multi-asset path for mapping inputs. |
 | `compute_stats` | `bool` | Eager `result.stats` pass; `False` leaves `stats=None` per run. |
 
 **Methods:**
@@ -297,7 +299,7 @@ Sizing primitives (`fixed_fraction_size`, `fixed_units_size`,
 |---|---|---|
 | `save` | `(path) -> None` | Pickle the full result. |
 | `load` | `(path) -> BacktestResult` | Load a pickled result (trusted sources only). |
-| `from_ledger` | `(run_id, ledger, config, ...) -> BacktestResult` | Rebuild from a ledger. |
+| `from_ledger` | `(ledger, config, *, market_data, instruments, fx_rates=None, benchmark=None, run_id=None) -> BacktestResult` | Rebuild from a ledger. |
 
 ---
 
@@ -416,7 +418,7 @@ This is separate from diagnostic logging (`logging.getLogger("ube")`).
 Initialize paper state. `config` is a `PaperConfig`. `db_path` enables SQLite
 persistence.
 
-### `ube.paper.step(data, signals, state, config, aux_data=None, execution_data=None) -> tuple[PaperState, list[LedgerEvent]]`
+### `ube.paper.step(data, signals, state, config, aux_data=None, start_from_ns=None, execution_data=None) -> tuple[PaperState, list[LedgerEvent]]`
 
 Process a window of bars. Returns updated state and new events. Pass optional
 finer `execution_data` to run the window two-timeframe (all backends): decisions
@@ -425,7 +427,7 @@ signal-grid slice is translated onto its execution grid once at the front-end
 and the backend drives the fine grid unchanged — see
 [Two-timeframe execution](data-and-signals.md#two-timeframe-execution).
 
-### `ube.paper.run(strategy_name, data, signals, config, *, db_path=None, run_id=None, aux_data=None, execution_data=None) -> tuple[PaperState, list[LedgerEvent]]`
+### `ube.paper.run(strategy_name, data, signals, config, *, db_path=None, run_id=None, aux_data=None, start_from_ns=None, execution_data=None) -> tuple[PaperState, list[LedgerEvent]]`
 
 Load-or-initialize wrapper around `step()`. Requires `db_path` or
 `config.state_path`.
@@ -436,7 +438,7 @@ Evaluate `signal_fn` over growing prefixes and process only the suffix after
 the cursor. `execution_data` is the fine grid aligned to `data` for two-timeframe
 streaming.
 
-### `PaperConfig(base, state_path=None, starting_balance=None, engine='nautilus', calendar_validate=True, calendar_strict=False)`
+### `PaperConfig(base, state_path=None, starting_balance=None, engine='nautilus', calendar_validate=True, calendar_strict=False, portfolio=None)`
 
 | Parameter | Description |
 |---|---|
@@ -446,6 +448,7 @@ streaming.
 | `engine` | Paper backend: `'vectorbt'`, `'backtrader'`, or `'nautilus'`. |
 | `calendar_validate` | Warn on out-of-session bars. |
 | `calendar_strict` | Raise on out-of-session bars. |
+| `portfolio` | Optional `PortfolioConfig` for portfolio paper sessions. |
 
 ### `PaperState`
 
@@ -462,6 +465,8 @@ streaming.
 | `aux_data` | Auxiliary series. |
 | `exit_seed` | Exit seed state. |
 | `last_funding_ns` | Last funding timestamp. |
+| `pending_decision` | Deferred decision from the previous step, if any. |
+| `stats_trade_count` | Trades already included in the persisted stats snapshot. |
 | `run_id` | Run identifier. |
 | `db_path` | SQLite path. |
 
@@ -469,11 +474,11 @@ streaming.
 
 | Method | Signature | Description |
 |---|---|---|
-| `save` | `() -> None` | Persist state. |
-| `load` | `(db_path, run_id) -> PaperState` | Load persisted state. |
-| `trade_table` | `(config, db_path, run_id) -> pd.DataFrame` | Build trade table. |
-| `window_start_ns` | `() -> int` | Replay window start. |
-| `get_config_dict` | `() -> dict` | Export config as dict. |
+| `save` | `(path, run_id='default') -> None` | Persist state to SQLite. |
+| `load` | classmethod `(path, run_id='default') -> PaperState` | Load persisted state. |
+| `trade_table` | `(db_path) -> pd.DataFrame` | Build trade table from persisted state. |
+| `window_start_ns` | `(*, warmup_ns=0) -> int` | Replay window start. |
+| `get_config_dict` | `() -> dict \| None` | Export the persisted config reference. |
 | `stats` | `(data, config, *, through_ns=None, periods_per_year=None, resample_to=None, return_policy='truncate', rf=0.0) -> StatsResult` | Four-tier statistics; `config` may be a `PaperConfig` or its inner `BacktestConfig`. |
 
 ### `OpenPosition`

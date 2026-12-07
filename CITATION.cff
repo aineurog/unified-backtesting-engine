@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use UBE in research, please cite it as below."
+title: "Unified Backtesting Engine"
+abstract: >-
+  One contract, one ledger, every engine. UBE puts a single engine-agnostic
+  interface and canonical result around VectorBT, Backtrader, and NautilusTrader:
+  validated bars and signals in, an append-only event ledger and derived
+  trades, equity curves, benchmark, and statistics out, with a shared risk,
+  sizing, and cost layer in between.
+authors:
+  - family-names: Jalil
+    given-names: "Syed Qaisar"
+    alias: aineurog
+repository-code: "https://github.com/aineurog/unified-backtesting-engine"
+url: "https://unified-backtesting-engine.readthedocs.io/"
+license: Apache-2.0
+type: software
+keywords:
+  - backtesting
+  - quantitative finance
+  - algorithmic trading
+  - vectorbt
+  - backtrader
+  - nautilus-trader
+version: "0.7.6"
+date-released: "2026-12-07"

@@ -3,7 +3,7 @@
 Install the docs, development, and engine extras, then run from the repository
 root:
 
-```powershell
+```bash
 python -m pip install -e ".[all,dev,docs]"
 pytest
 mkdocs build --strict
@@ -24,7 +24,7 @@ The test suite is organized as:
 
 Regenerate deterministic bar fixtures with:
 
-```powershell
+```bash
 python tests/fixtures/generate.py
 ```
 

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://unified-backtesting-engine.readthedocs.io/
+    about: Read the guides, tutorials, and API reference before filing an issue.
+  - name: Security report
+    url: https://github.com/aineurog/unified-backtesting-engine/security/advisories/new
+    about: Report vulnerabilities privately, not as a public issue.

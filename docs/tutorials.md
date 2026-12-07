@@ -8,9 +8,11 @@ Step-by-step guides for backtesting and paper trading with UBE.
 
 ### 1. Install
 
-```powershell
-python -m pip install -e ".[backtrader]"
+```bash
+pip install "unified-backtesting-engine[backtrader]"
 ```
+
+From a source checkout, use `pip install -e ".[backtrader,dev,docs]"` instead.
 
 ### 2. Prepare Data
 
@@ -28,6 +30,8 @@ bars = pd.DataFrame({
     "close":  [100.5 + i * 0.1 for i in range(100)],
     "volume": [1000] * 100,
 })
+
+market_data = ube.MarketData.from_dataframe(bars, timestamp_col="timestamp")
 ```
 
 ### 3. Define Signals
@@ -55,7 +59,6 @@ def momentum(md: ube.MarketData) -> int:
         return -1
     return 0
 
-market_data = ube.MarketData.from_dataframe(bars, timestamp_col="timestamp")
 signals = ube.from_callable(momentum, market_data)
 ```
 
@@ -83,7 +86,7 @@ config = ube.BacktestConfig(
 ### 5. Run and Inspect
 
 ```python
-result = ube.run(bars, signals, config)
+result = ube.run(market_data, signals, config)
 
 print(result.trade_table[["entry_datetime", "exit_datetime", "side",
                            "quantity", "realized_pnl", "balance"]])
@@ -112,7 +115,7 @@ for eng in engines:
         ),
         engine_overrides={"starting_balance": 10_000.0},
     )
-    results[eng] = ube.run(bars, signals, cfg)
+    results[eng] = ube.run(market_data, signals, cfg)
 
 for eng, res in results.items():
     fills = [e for e in res.ledger.events
@@ -190,7 +193,7 @@ Process a batch of bars through the paper engine:
 ```python
 import ube
 
-paper_cfg = ube.PaperConfig(
+paper_cfg = ube.paper.PaperConfig(
     base=ube.BacktestConfig(
         instrument=ube.Instrument(symbol="GBPUSD", asset_class="forex",
                                  settlement_currency="USD"),
@@ -206,8 +209,13 @@ paper_cfg = ube.PaperConfig(
 )
 
 state = ube.paper.init(paper_cfg, run_id="gbpusd-demo", db_path="paper.db")
-state, events = ube.paper.step(market_data, signals, paper_cfg,
-                               aux_data={"atr_1m": atr_series})
+state, events = ube.paper.step(
+    market_data,
+    signals,
+    state,
+    paper_cfg,
+    aux_data={"atr_1m": atr_series},
+)
 print(f"Open position: {state.open_position}")
 print(f"New events: {len(events)}")
 ```
@@ -227,9 +235,14 @@ state = ube.paper.init(paper_cfg, run_id="gbpusd-live", db_path="paper.db")
 for new_bars in bar_feed:
     md = ube.MarketData.from_dataframe(new_bars, timestamp_col="timestamp")
     sig = ube.from_callable(my_strategy, md)
-    state, events = ube.paper.step(md, sig, paper_cfg,
-                                   aux_data={"atr_1m": atr_series})
-    state.save()
+    state, events = ube.paper.step(
+        md,
+        sig,
+        state,
+        paper_cfg,
+        aux_data={"atr_1m": atr_series},
+    )
+    state.save("paper.db", "gbpusd-live")
     print(f"cursor={state.last_processed_ns} events={len(events)} "
           f"open={state.open_position}")
 ```
@@ -254,12 +267,14 @@ def signal_fn(md: ube.MarketData) -> int:
         return 0
     return 1 if md.close[-1] > md.close[-2] else -1
 
+state = ube.paper.init(paper_cfg, run_id="auto-demo", db_path="paper.db")
 events = ube.paper.run_auto(
     market_data,
     signal_fn,
     paper_cfg,
-    run_id="auto-demo",
+    state=state,
 )
+state.save("paper.db", "auto-demo")
 print(f"Processed {len(events)} events")
 ```
 
@@ -272,7 +287,7 @@ The ledger is the source of truth:
 ```python
 import ube
 
-result = ube.run(bars, signals, config)
+result = ube.run(market_data, signals, config)
 
 for e in result.ledger.events:
     kind = e.event_type.name
@@ -285,12 +300,19 @@ for e in result.ledger.events:
         print(f"FUNDING amount={e.amount}")
 ```
 
-Rebuild a result from a ledger:
+Rebuild the derived views from a ledger. Mark-to-market needs the bars and the
+instrument metadata, and `run_id` is keyword-only:
 
 ```python
 from ube.core.result import BacktestResult
 
-result2 = BacktestResult.from_ledger("rebuild", result.ledger, config)
+result2 = BacktestResult.from_ledger(
+    result.ledger,
+    config,
+    market_data={config.instrument.symbol: market_data},
+    instruments={config.instrument.symbol: config.instrument},
+    run_id="rebuild",
+)
 ```
 
 ---
@@ -321,26 +343,66 @@ result = ube.run(market_data, signals, config,
 
 ---
 
-## Tutorial 9: Multi-Instrument Portfolio (Nautilus)
+## Tutorial 9: Multi-Instrument Portfolio
+
+A portfolio run shares one pool of capital across several instruments. Declare the
+instruments and the split in a `PortfolioConfig`, set it on `BacktestConfig.portfolio`,
+and pass `{symbol: MarketData}` plus `{symbol: Signals}` mappings to `ube.run`. Each leg
+is still executed by the configured engine; UBE seeds every leg with its share of the
+shared account and merges the per-leg ledgers into one combined equity curve.
 
 ```python
 import ube
 
-config = ube.BacktestConfig(
-    instrument=ube.Instrument(symbol="PORTFOLIO", asset_class="stocks",
-                             settlement_currency="USD"),
-    engine="nautilus",
+aapl = ube.Instrument(symbol="AAPL", asset_class="stocks", settlement_currency="USD")
+msft = ube.Instrument(symbol="MSFT", asset_class="stocks", settlement_currency="USD")
+goog = ube.Instrument(symbol="GOOG", asset_class="stocks", settlement_currency="USD")
+
+portfolio = ube.PortfolioConfig(
+    instruments=(aapl, msft, goog),
     base_currency="USD",
-    risk=ube.RiskConfig(
-        sizing=ube.SizeModel(kind="equal_weight", value=3),
-    ),
-    benchmark=ube.BenchmarkConfig(kind="buy_and_hold"),
+    allocation=ube.EqualWeight(),          # 1/3 of the shared pool per leg
 )
 
-# Portfolio input: mapping of instrument_id -> MarketData
-portfolio_data = {"AAPL": md_aapl, "MSFT": md_msft, "GOOG": md_goog}
-result = ube.run(portfolio_data, portfolio_signals, config)
+config = ube.BacktestConfig(
+    instrument=aapl,                       # must be one of the portfolio instruments
+    base_currency="USD",                   # must match portfolio.base_currency
+    portfolio=portfolio,
+    engine="nautilus",
+    risk=ube.RiskConfig(sizing=ube.SizeModel(kind="all_in")),
+    engine_overrides={"starting_balance": 100_000.0},
+)
+
+data = {"AAPL": md_aapl, "MSFT": md_msft, "GOOG": md_goog}
+signals = {"AAPL": sig_aapl, "MSFT": sig_msft, "GOOG": sig_goog}
+result = ube.run(data, signals, config)
+
+print(f"Combined equity: {result.equity_curve.equity[-1]:.2f}")
+for symbol in result.equity_curve_by_instrument:
+    trades = sum(1 for trade in result.trades if trade.instrument_id == symbol)
+    print(f"{symbol}: {trades} trades")
 ```
+
+Use `FixedWeight` for a non-uniform split:
+
+```python
+portfolio = ube.PortfolioConfig(
+    instruments=(aapl, msft, goog),
+    base_currency="USD",
+    allocation=ube.FixedWeight(weights={"AAPL": 0.5, "MSFT": 0.3, "GOOG": 0.2}),
+)
+```
+
+Rules:
+
+- `PortfolioConfig` symbols must be unique, and the data/signal mapping keys must match
+  them exactly (`ConfigError` otherwise).
+- Both `base_currency` and `portfolio.base_currency` must be declared and agree.
+- `config.instrument` must be one of the portfolio instruments.
+- `FixedWeight` fractions must be finite, non-negative, sum to at most `1.0`, and cover
+  every instrument; any unallocated fraction stays in cash.
+- `fixed_units` sizing is rejected for a shared-capital portfolio — use a
+  capital-proportional model such as `all_in` or `fixed_fraction`.
 
 ---
 

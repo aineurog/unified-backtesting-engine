@@ -10,8 +10,8 @@ independent curves.
 The single-instrument path is unchanged. Portfolio mode is opt-in through
 `BacktestConfig.portfolio` (backtests) or `PaperConfig.portfolio` (paper trading).
 
-- Backtest example: [`examples/07_portfolio_backtest.py`](../examples/07_portfolio_backtest.py)
-- Paper-trading example: [`examples/08_portfolio_paper_trading.py`](../examples/08_portfolio_paper_trading.py)
+- Backtest example: [`examples/07_portfolio_backtest.py`](https://github.com/aineurog/unified-backtesting-engine/blob/main/examples/07_portfolio_backtest.py)
+- Paper-trading example: [`examples/08_portfolio_paper_trading.py`](https://github.com/aineurog/unified-backtesting-engine/blob/main/examples/08_portfolio_paper_trading.py)
 
 Both examples run single-asset and multi-asset cases for NautilusTrader, VectorBT and
 Backtrader.

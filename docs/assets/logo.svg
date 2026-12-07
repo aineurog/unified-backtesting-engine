@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Unified Backtesting Engine">
+  <rect width="64" height="64" rx="14" fill="#3949ab"/>
+  <path d="M16 22v20M24 16v32M32 20v24M40 14v36M48 24v16"
+        stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
+</svg>
