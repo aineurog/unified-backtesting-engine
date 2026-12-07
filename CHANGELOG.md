@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.7] - 2026-12-07
+
+### Fixed
+
+- CI: `test_risk_timing_parity.py` and `test_sizing_leverage_parity.py` are now in the
+  `ENGINE_TESTS` collection guard, so engine-free and single-engine jobs skip them
+  instead of failing collection with `unknown engine '…' — registered engines: none`.
+
 ## [0.7.6] - 2026-12-07
 
 ### Changed
