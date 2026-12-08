@@ -60,6 +60,7 @@ from ube.core.execution import ExecutionTiming, first_risk_check_bar
 from ube.core.risk.exits import (
     Exit,
     first_reached_exit,
+    level_crossed_at_open,
     level_in_force_at_open,
     touched_fill_price,
 )
@@ -511,10 +512,28 @@ class BacktraderStrategy(BtStrategyBase):  # type: ignore[misc]  # untyped backt
 
             # Precedence (§9.4): under ``next_open`` a decision exit fills at this bar's
             # OPEN — ahead of any intra-bar move, so it pre-empts a stop/target the same
-            # bar wicks through. Under a close fill the intra-bar touch happens first, so
-            # the resting risk exit wins over the close-decided signal.
+            # bar merely wicks through. The one exception is a *gap*: a level the open is
+            # already at/beyond was crossed before the decision order could execute, so the
+            # gapped risk exit fires at the open instead, labelled by its level rather than
+            # the signal. Under a close fill the intra-bar touch happens first, so the
+            # resting risk exit always wins over the close-decided signal.
+            fired: BtExitLine | _SignalExit | None
             if ctx.fill_at_open:
-                fired = decision_fired if decision_fired is not None else touched_fired
+                gapped = touched_fired is not None and self._touched_gapped_at_open(
+                    touched_fired, i
+                )
+                if gapped and isinstance(decision_fired, _SignalExit):
+                    # The open already crossed the level, so the resting stop/target fills
+                    # there — ahead of the decision order that also executes at the open.
+                    # Book it as a full close at the open labelled by the level (not
+                    # "signal"), while still re-entering the flip leg the signal asked for.
+                    fired = replace(
+                        decision_fired, reason=cast(BtExitLine, touched_fired).reason
+                    )
+                elif gapped:
+                    fired = touched_fired
+                else:
+                    fired = decision_fired if decision_fired is not None else touched_fired
             else:
                 fired = touched_fired if touched_fired is not None else decision_fired
 
@@ -627,6 +646,27 @@ class BacktraderStrategy(BtStrategyBase):  # type: ignore[misc]  # untyped backt
             )
         ):
             self._maybe_entry(i)
+
+    def _touched_gapped_at_open(self, line: BtExitLine, bar: int) -> bool:
+        """Whether ``line``'s level was already crossed by this bar's open (a real gap).
+
+        The crossing test uses the level in force at the open — the prior bar's — so a
+        path-dependent level that ratcheted past the open after it printed is not
+        mistaken for a gap. On the position's first bar nothing was resting yet, so the
+        open cannot have gapped it.
+        """
+        pos = self._pos
+        if pos is None or line.level is None:
+            return False
+        prior = level_in_force_at_open(line.level, bar=bar, entry_bar=pos.entry_bar)
+        if prior is None:
+            return False
+        return level_crossed_at_open(
+            side=pos.side,
+            open_price=float(self.data.open[0]),
+            level=prior,
+            target=line.reason == "take_profit",
+        )
 
     def _maybe_entry(self, i: int) -> None:
         pos = self._pos

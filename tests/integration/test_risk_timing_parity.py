@@ -368,3 +368,170 @@ def test_signal_exit_timing_is_engine_agnostic(
         )
     assert len(set(structures.values())) == 1, structures
     assert structures["vectorbt"] == expected
+
+
+# ---------------------------------------------------------------------------
+# Gapped risk exit on a *reversal* bar (§8). Under next_open the decision order
+# and a resting level both act at the bar open. When the open has already gapped
+# through the level, the risk exit wins and is labelled by its level — not
+# "signal". Regression: Backtrader preferred the decision exit unconditionally,
+# mislabelling a gapped-through take-profit/stop as a signal exit.
+# ---------------------------------------------------------------------------
+
+# Post-gap bars sit between the flipped short's stop and target, so only the long round
+# trip closes; the short leg is left open (unrealized) and does not add a second trade.
+_HOLD = [(104.0, 104.5, 103.5, 104.0)] * 3
+_GAP_REVERSAL_ROWS = {
+    # Bar 2 opens 105, gapped above the 103 take-profit (its low, 104, never reaches
+    # the level); the flip decided on bar 1 executes on this same bar.
+    "take_profit": [Z, Q, (105.0, 106.0, 104.0, 105.0), *_HOLD],
+    # Bar 2 opens 97, gapped below the 98 stop; the flip executes on this bar.
+    "stop_loss": [
+        Z,
+        Q,
+        (97.0, 98.0, 96.0, 97.0),
+        (98.0, 98.5, 97.5, 98.0),
+        (98.0, 98.4, 97.6, 98.0),
+        (98.0, 98.4, 97.6, 98.0),
+    ],
+}
+_GAP_REVERSAL_FILL = {"take_profit": 105.0, "stop_loss": 97.0}
+
+
+@pytest.mark.parametrize("reason", tuple(_GAP_REVERSAL_ROWS))
+def test_gapped_risk_exit_on_reversal_bar_is_labelled_by_level(reason: str) -> None:
+    md = _market_data(_GAP_REVERSAL_ROWS[reason])
+    bars = _bar_index(md)
+    targets = from_target(np.array([1, -1, -1, -1, -1, 0]))
+    want_fill = _GAP_REVERSAL_FILL[reason]
+    structures: dict[str, tuple[int, int, int, str]] = {}
+    for engine in ENGINES:
+        cfg = BacktestConfig(
+            instrument=INSTR,
+            engine=engine,
+            signal=SignalConfig(on_opposite_signal="reverse"),
+            risk=RiskConfig(exit=_exits()),
+            execution_timing="next_open",
+            engine_overrides={"starting_balance": START},
+        )
+        result = ube.run(md, targets, cfg, log_path=None)
+        assert len(result.trades) == 1, (engine, reason, result.trades)
+        t = result.trades[0]
+        assert t.side == 1
+        assert bars[int(t.exit_timestamp)] == 2, (engine, reason, t.exit_timestamp)
+        assert t.exit_reason == reason, (engine, reason, t.exit_reason)
+        assert t.exit_price == pytest.approx(want_fill, abs=0.2), (
+            engine, reason, t.exit_price
+        )
+        structures[engine] = (
+            t.side,
+            bars[int(t.entry_timestamp)],
+            bars[int(t.exit_timestamp)],
+            t.exit_reason,
+        )
+    assert len(set(structures.values())) == 1, structures
+
+
+@pytest.mark.parametrize("reason", tuple(_GAP_REVERSAL_ROWS))
+def test_paper_gapped_reversal_books_entry_then_level_close(reason: str) -> None:
+    """Paper books the entry, then the gapped level close, then the flip — causally.
+
+    Regression: the Nautilus paper backend closed the not-yet-filled entry at the open as
+    a ``signal`` *before* the entry fill, producing a phantom exit and an oversized flip.
+    It must land the entry first, close it at the gap open labelled by the resting level,
+    then open the opposite leg on the same bar.
+    """
+    md = _market_data(_GAP_REVERSAL_ROWS[reason])
+    bars = _bar_index(md)
+    want_fill = _GAP_REVERSAL_FILL[reason]
+    targets = from_target(np.array([1, -1, -1, -1, -1, 0]))
+    fills_by_engine: dict[str, tuple[tuple[int, int, float, str | None], ...]] = {}
+    for engine in ENGINES:
+        base = BacktestConfig(
+            instrument=INSTR,
+            signal=SignalConfig(on_opposite_signal="reverse"),
+            risk=RiskConfig(exit=_exits()),
+            execution_timing="next_open",
+        )
+        cfg = PaperConfig(base=base, engine=engine, starting_balance=START)
+        _, events = step(md, targets, init(cfg), cfg)
+        fills_by_engine[engine] = tuple(
+            (e.side, bars[int(e.timestamp)], round(float(e.price), 6), e.exit_reason)
+            for e in events
+            if e.event_type is EventType.FILL
+        )
+
+    # Every paper engine agrees to the tick.
+    assert len(set(fills_by_engine.values())) == 1, fills_by_engine
+    fills = fills_by_engine["nautilus"]
+    assert len(fills) == 3, fills
+
+    # Entry on bar 1, then the gapped level close on bar 2, then the flip open on bar 2.
+    entry = fills[0]
+    assert (entry[0], entry[1], entry[3]) == (1, 1, None), fills
+    assert entry[2] == pytest.approx(100.0), fills
+    exit_fills = [f for f in fills if f[3] is not None]
+    assert len(exit_fills) == 1, fills
+    side, bar, price, booked = exit_fills[0]
+    assert (side, bar, booked) == (-1, 2, reason), fills
+    assert price == pytest.approx(want_fill), fills
+    # The flip opens on the bar the close booked, at the gapped price, and stays open.
+    flips = [f for f in fills if f[0] == -1 and f[3] is None]
+    assert len(flips) == 1 and flips[0][1] == 2, fills
+    assert flips[0][2] == pytest.approx(want_fill), fills
+    # No phantom ``signal``-labelled close from the old fill-lag workaround.
+    assert [f for f in fills if f[3] == "signal"] == [], fills
+
+
+# ---------------------------------------------------------------------------
+# Same-bar entry + take-profit fold order. A fresh entry and the take-profit
+# that closes it can fill on the same bar. Nautilus's fills report lists them by
+# internal index, sometimes the exit before the entry; the fold must order them by
+# causal trade sequence so the round trip is one take_profit trade, not a phantom
+# opposite position labelled "signal" (the reported "gap TP classified as signal").
+# ---------------------------------------------------------------------------
+
+_SAME_BAR_ENTRY_TP_ROWS = [
+    (100.0, 100.0, 100.0, 100.0),
+    (100.52, 100.78, 99.68, 100.2),
+    (100.77, 101.25, 99.39, 99.98),
+    (99.99, 100.75, 98.5, 99.12),
+    (99.93, 102.69, 99.03, 101.86),
+    (102.33, 104.67, 101.85, 103.96),
+    (114.36, 115.09, 113.28, 113.52),
+    (113.39, 113.56, 112.35, 113.49),
+]
+
+
+def test_same_bar_entry_and_take_profit_fold_as_one_trade() -> None:
+    md = _market_data(_SAME_BAR_ENTRY_TP_ROWS)
+    bars = _bar_index(md)
+    targets = from_target(np.array([-1, -1, 1, 0, 1, 1, 1, -1]))
+    exits = (StopLoss(percent=0.02), TakeProfit(percent=0.02))
+
+    structures: dict[str, tuple[tuple[int, int, int, str], ...]] = {}
+    for engine in ("vectorbt", "nautilus"):
+        cfg = BacktestConfig(
+            instrument=INSTR,
+            engine=engine,
+            signal=SignalConfig(on_opposite_signal="reverse"),
+            risk=RiskConfig(exit=exits),
+            execution_timing="next_open",
+            compute_stats=False,
+            engine_overrides={"starting_balance": START},
+        )
+        result = ube.run(md, targets, cfg, log_path=None)
+        structures[engine] = tuple(
+            (
+                t.side,
+                bars[int(t.entry_timestamp)],
+                bars[int(t.exit_timestamp)],
+                t.exit_reason,
+            )
+            for t in result.trades
+        )
+
+    assert structures["nautilus"] == structures["vectorbt"], structures
+    # The bar-5 long opened and took profit on the same bar; it must fold as a
+    # take_profit long, not a phantom short labelled "signal".
+    assert structures["nautilus"][-1] == (1, 5, 5, "take_profit"), structures

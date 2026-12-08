@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.8] - 2026-12-08
+
+### Fixed
+
+- Gap-through exits on a reversal bar are labelled by the resting level
+  (`take_profit`/`stop_loss`), not `signal`, at the gapped open. `backtrader` previously
+  kept the signal label when the open had already crossed a live stop/target; it now
+  books the level while still re-entering the flipped leg.
+- `nautilus` backtest: same-timestamp fills are ordered by causal `trade_id`, so a
+  take-profit that closes a freshly opened position on the same bar folds as one trade
+  instead of a phantom opposite position labelled `signal`.
+- `nautilus` paper: a reversal signalled before the entry fill lands is booked causally —
+  entry, then the level-labelled close at the gap open, then the flip on the same bar —
+  instead of closing the not-yet-filled entry as `signal` (which produced a phantom exit
+  and an oversized flip). Sandbox volume is scaled so an order fills whole in one tick
+  rather than ~¼ and silently dropping the remainder.
+
 ## [0.7.7] - 2026-12-07
 
 ### Fixed

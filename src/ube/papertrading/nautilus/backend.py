@@ -192,8 +192,18 @@ class NautilusPaperEngine(PaperEngine):
             min_close = float(np.min(data.close)) if n > 0 else 1.0
             max_order_qty = (max_notional / min_close) if min_close > 0 else max_notional
             max_vol = float(np.max(data.volume)) if n > 0 and len(data.volume) else 0.0
+            # The sandbox splits each bar's volume into four trade ticks (tick size
+            # ``max(volume/4, increment)``), and an order submitted *during* a bar only
+            # sees the ticks that remain — so a single tick must be able to fill the
+            # largest order on its own, not merely the whole bar. Scaling by
+            # ``4 * max_order_qty`` makes each tick >= ``max_order_qty``; without the
+            # factor 4 the entry/close fills only ~¼ of the requested quantity and the
+            # remainder is never accumulated (the strategy drops the id after the first
+            # partial), silently trading a quarter-size position in paper only.
             volume_scale = (
-                max(1.0, max_order_qty / max_vol) if max_vol > 0 else max(1.0, max_order_qty)
+                max(1.0, 4.0 * max_order_qty / max_vol)
+                if max_vol > 0
+                else max(1.0, 4.0 * max_order_qty)
             )
             # Bars are published to the sandbox with **live-clock** timestamps. The sandbox
             # execution client advances its own (Test) clock by each bar's ``ts_init`` and

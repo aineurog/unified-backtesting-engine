@@ -699,8 +699,23 @@ def _fill_timestamp_ns(row: Any) -> int:
     return int(value) if value is not None else int(ts)
 
 
+def _fill_sequence(row: Any) -> int:
+    """A monotonic per-fill sequence from the report's ``trade_id`` (0 if unparsable).
+
+    Nautilus assigns ``trade_id`` in the order it generates fills, so it increases with
+    causality within a timestamp. The report's *row* order does not: an intra-bar
+    take-profit that closes a freshly opened position can be listed before that entry's
+    own fill. Splitting fills of one order share a ``trade_id`` and stay in report order
+    under the stable sort.
+    """
+    try:
+        return int(str(row["trade_id"]).rsplit("-", 1)[-1])
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
 def _fills_chronological(fills: Any) -> list[tuple[object, Any]]:
-    """Order a fills-report frame's rows by fill timestamp (stable).
+    """Order a fills-report frame's rows by ``(ts_event, trade_id)`` (stable).
 
     Nautilus's fills-report rows follow its internal index rather than the
     chronological ``ts_event`` order. The fold accumulates running signed net
@@ -708,11 +723,15 @@ def _fills_chronological(fills: Any) -> list[tuple[object, Any]]:
     timestamp, so a non-chronological report misattributes ``position_after`` to the
     wrong timestamps — an intra-bar stop fill can precede its own entry fill and
     leave a phantom opposite-sign position on the equity-curve grid, corrupting the
-    marks (§4.6). A stable sort by ``ts_event`` makes the sequence chronological
-    while preserving the report's relative order for same-timestamp rows (split
-    fills), so the final running net stays identical.
+    marks (§4.6). And two different orders can fill on the *same* bar: a fresh entry and
+    the take-profit that immediately closes it. Sorting same-timestamp rows by
+    ``trade_id`` restores the causal entry-then-exit order, so the round trip folds as
+    one trade rather than a phantom opposite position labelled ``signal``.
     """
-    return sorted(fills.iterrows(), key=lambda item: _fill_timestamp_ns(item[1]))
+    return sorted(
+        fills.iterrows(),
+        key=lambda item: (_fill_timestamp_ns(item[1]), _fill_sequence(item[1])),
+    )
 
 
 

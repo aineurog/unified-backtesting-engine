@@ -130,6 +130,9 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         #: Per-order fill-price overrides for the open leg (next_open fills at the bar's
         #: open; the sandbox would otherwise book the bar close).
         self._open_prices: dict[Any, float] = {}
+        # Fill-bar ts override for an open whose sandbox fill lands a bar after it was
+        # priced (the deferred reverse leg). Keyed by client order id, popped on fill.
+        self._open_hist_ts: dict[Any, int] = {}
         self._sim_side = config.open_position.side if config.open_position else 0
         self._sim_qty = float(config.open_position.quantity) if config.open_position else 0.0
         # Qty of the most recent ``_submit_open`` order — used as a fallback for close
@@ -168,6 +171,12 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         # (reason, fraction, execution price, trigger ts) of a risk exit detected while
         # the entry order is still in flight; applied once its fill lands.
         self._pending_risk_exit: tuple[str, float, float, int] | None = None
+        # A signal close/reverse decided on a bar whose entry fill is still in flight
+        # (the sandbox lags the open by one bar). The close and the flip's open both
+        # execute at that bar's open, but the entry must book first so the ledger stays
+        # causal. Stashed here and applied in ``on_order_filled`` when the entry lands:
+        # ``{"desired": int, "price": float, "ts": int, "gap_reason": str | None}``.
+        self._pending_reverse: dict[str, Any] | None = None
         # Bar history for exit level computation (vectorized, §8). Stored as
         # raw Bar objects to rebuild MarketData for exit_triggered.
         self._bars: list[Bar] = []
@@ -943,20 +952,47 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
                     self._submit_close(exec_price, exit_reason=gap_reason)
                 else:
                     self._submit_close(exec_price)
+                # A risk exit stashed against the entry fill that is still in flight is
+                # moot once this signal has closed the position — there is nothing left
+                # for it to close. Left set, it would emit a second close when the stale
+                # entry fill eventually lands, clobbering the new position.
+                self._pending_risk_exit = None
+                self._sim_side = 0
+                self._sim_qty = 0.0
+                self._entry_bar = None
+                self._entry_price = None
             elif self._sim_side != 0 and self._pending_open_qty > 0:
-                # Fill lag: the prior open fill hasn't arrived yet, so ``_sim_qty`` is
-                # stale. Emit a synthetic close synchronously so the ledger's cash trail
-                # is complete before the new position opens.
-                self._emit_synthetic_close(exec_price)
-            # A risk exit stashed against the entry fill that is still in flight is moot
-            # once this signal has closed the position — there is nothing left for it to
-            # close. Left set, it would emit a second close when the stale entry fill
-            # eventually lands, and that phantom close would clobber the new position.
-            self._pending_risk_exit = None
-            self._sim_side = 0
-            self._sim_qty = 0.0
-            self._entry_bar = None
-            self._entry_price = None
+                # Fill lag: the position this signal reverses was opened but its fill has
+                # not landed, so there is nothing on the books to close yet. Emitting the
+                # synthetic close now would book the exit *before* its entry. Defer the
+                # close *and* the flip's open to the moment the entry fill arrives
+                # (``on_order_filled``) so the ledger books entry → close → re-entry in
+                # causal order; a close that gapped a resting level is labelled by that
+                # level (e.g. ``take_profit``) rather than ``signal``.
+                self._pending_reverse = {
+                    "desired": desired,
+                    "price": float(exec_price),
+                    "ts": int(self._hist_ts),
+                    "gap_reason": self._gap_risk_at_open(exec_price),
+                }
+                self._pending_risk_exit = None
+                # Mirror the post-reverse predictive side so this bar's risk/signal logic
+                # sees the flipped position (the entry fill overwrites this when it lands).
+                self._sim_side = desired
+                self._sim_qty = 0.0
+                self._entry_bar = len(self._bars) - 1 if desired != 0 else None
+                self._entry_price = (
+                    self._slipped(exec_price, desired) if desired != 0 else None
+                )
+                if desired != 0:
+                    self._last_funding_ns = self._hist_ts
+                return
+            else:
+                self._pending_risk_exit = None
+                self._sim_side = 0
+                self._sim_qty = 0.0
+                self._entry_bar = None
+                self._entry_price = None
         if desired != 0:
             self._submit_open(desired, exec_price)
             # Record entry for risk-exit level computation (vectorized, §8). Anchored to
@@ -1026,6 +1062,12 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         # entry's own events are appended, so the returned event stream stays
         # chronological (entry on its bar, then the close on the later trigger bar).
         pending_risk: tuple[str, float, float | None, int] | None = None
+        # A signal close/reverse deferred while this entry was in flight; likewise applied
+        # after the entry events so the close books against a position that now exists.
+        pending_reverse = self._pending_reverse
+        self._pending_reverse = None
+        # Fill-bar override for a leg priced on an earlier bar (the deferred flip).
+        pinned_hist: int | None = None
 
         if is_open:
             exit_reason: str | None = None
@@ -1033,6 +1075,7 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
             self._sim_qty = float(event.last_qty.as_double())
             # next_open books the entry at the bar open, not the sandbox's bar close.
             fill_price = self._open_prices.pop(coid, fill_price)
+            pinned_hist = self._open_hist_ts.pop(coid, None)
             base_px = (
                 float(fill_price)
                 if fill_price is not None
@@ -1076,6 +1119,10 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
             # events are appended (below) so the two book in chronological order.
             pending_risk = self._pending_risk_exit
             self._pending_risk_exit = None
+            if pending_reverse is not None:
+                # The deferred reverse's close+flip supersede a risk exit stashed after
+                # the deferral (the flip leg did not exist on the bar it was stashed for).
+                pending_risk = None
         elif is_close:
             exit_reason = close_reason or "signal"
             # Release the in-flight close-leg reserve: the fill below books the real
@@ -1101,11 +1148,15 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
             return
 
         # The fill's ``ts_init`` is the bar's *live* ts; map it back to the historical
-        # (test-clock) ts so the ledger stays on the ube timeline.
-        hist = self._hist_ts
-        reg = SIGNAL_REGISTRY.at(int(event.ts_init))
-        if len(reg) == 5 and reg[4]:
-            hist = int(reg[4])
+        # (test-clock) ts so the ledger stays on the ube timeline. A leg pinned to an
+        # earlier bar (the deferred flip, whose sandbox fill lands a bar late) overrides it.
+        if pinned_hist is not None:
+            hist = pinned_hist
+        else:
+            hist = self._hist_ts
+            reg = SIGNAL_REGISTRY.at(int(event.ts_init))
+            if len(reg) == 5 and reg[4]:
+                hist = int(reg[4])
         side = 1 if event.is_buy else -1
         qty = float(event.last_qty.as_double())
         # §8: price-level slippage applies to *every* fill — entries, signal closes, and
@@ -1180,6 +1231,39 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
                     ts_override=pending_ts,
                 )
                 self._sim_qty -= partial
+        # Apply a signal close/reverse deferred while this entry was in flight. The entry
+        # now exists, so the close books against it on the bar that triggered the signal
+        # (labelled by any gapped level), then the flipped leg opens at that same bar.
+        if pending_reverse is not None:
+            self._apply_pending_reverse(pending_reverse)
+
+    def _apply_pending_reverse(self, pending: dict[str, Any]) -> None:
+        """Close the just-landed entry and open the flip, on the bar that signalled it."""
+        pr_ts = int(pending["ts"])
+        self._emit_synthetic_close(
+            float(pending["price"]),
+            exit_reason=str(pending.get("gap_reason") or "signal"),
+            ts_override=pr_ts,
+        )
+        self._sim_side = 0
+        self._sim_qty = 0.0
+        self._entry_bar = None
+        self._entry_price = None
+        self._reset_exit_seed()
+        desired = int(pending.get("desired", 0))
+        if desired != 0:
+            # The flip prices at the signal bar's open but its sandbox fill lands a bar
+            # later; pin both the fill price and its booking ts back to that bar so the
+            # round trip folds like the backtest.
+            self._submit_open(
+                desired,
+                float(pending["price"]),
+                ts_override=pr_ts,
+                fill_hist_ts=pr_ts,
+            )
+            self._entry_bar = len(self._bars) - 1
+            self._entry_price = self._slipped(float(pending["price"]), desired)
+            self._last_funding_ns = pr_ts
 
     # -- synthetic close for fill-lag reversals ----------------------------- #
 
@@ -1370,7 +1454,14 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         stepped = floor_to_step(scalar, step)
         return instr.make_qty(float(stepped))
 
-    def _submit_open(self, desired: int, price: float | None) -> None:
+    def _submit_open(
+        self,
+        desired: int,
+        price: float | None,
+        *,
+        ts_override: int | None = None,
+        fill_hist_ts: int | None = None,
+    ) -> None:
         if self._instrument is None or price is None:
             return
         side = OrderSide.BUY if desired == 1 else OrderSide.SELL
@@ -1393,10 +1484,12 @@ class UbePaperStrategy(Strategy):  # type: ignore[misc]
         # Pin the fill to the execution price (§6.1): for next_open that is the bar open,
         # whereas the sandbox would book the bar close.
         self._open_prices[order.client_order_id] = float(price)
+        if fill_hist_ts is not None:
+            self._open_hist_ts[order.client_order_id] = int(fill_hist_ts)
         self._events.append(
             LedgerEvent(
                 EventType.ORDER_SUBMITTED,
-                self._hist_ts,
+                self._hist_ts if ts_override is None else int(ts_override),
                 self._iid,
                 order_id=str(order.client_order_id),
                 side=desired,

@@ -308,12 +308,15 @@ into the running equity that sizes later entries, so the ledger stays correct fr
 that bar on. `next_close`/`same_close` are unchanged: there the signal fill *is* the
 close, so intra-bar touches legitimately precede it.
 
-**Labels.** `backtrader` exits at the open on such a bar but, on a *gap*, labels
-the exit `signal` rather than the risk reason (same price, different label). The
-parity suite (`tests/parity/test_same_bar_precedence.py`) asserts the
-physically-realisable invariant — the reversal is booked and the close is never
-below the open while a short opens there — across engines rather than forcing this
-edge case to identical labels.
+**Labels and paper parity.** Every engine now labels a gapped-through exit by its
+risk reason (`stop_loss`/`take_profit`), not `signal`, at the open price. In paper
+trading the entry fill lags its submission by one bar, so a reversal signalled before
+that fill lands is booked **causally** — entry, then the level-labelled close at the
+gap open, then the flipped leg on the same bar — rather than closing a position that
+is not yet on the books. The parity suites
+(`tests/parity/test_same_bar_precedence.py`,
+`tests/integration/test_risk_timing_parity.py`) assert this across backtest and paper
+engines.
 
 ## Cost Model
 
