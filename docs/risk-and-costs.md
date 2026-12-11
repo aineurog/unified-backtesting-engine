@@ -308,6 +308,16 @@ into the running equity that sizes later entries, so the ledger stays correct fr
 that bar on. `next_close`/`same_close` are unchanged: there the signal fill *is* the
 close, so intra-bar touches legitimately precede it.
 
+**Same-side re-entries after an entry-bar exit.** vectorbt's native stops ignore the
+bar a position opened on, so under `next_open` a position stopped or taken profit on
+its **own entry bar** stays *open* in vectorbt while the core has already closed it.
+A later same-side entry signal is then swallowed — vectorbt thinks it is still
+positioned. The adapter synthesises those swallowed entries (chaining each through
+its own exit and folding its realised PnL into the running equity that sizes later
+entries), so no re-entry is dropped and the round trips match
+`backtrader`/`nautilus` in both backtest and paper
+(`tests/integration/test_same_bar_reentry_parity.py`).
+
 **Labels and paper parity.** Every engine now labels a gapped-through exit by its
 risk reason (`stop_loss`/`take_profit`), not `signal`, at the open price. In paper
 trading the entry fill lags its submission by one bar, so a reversal signalled before

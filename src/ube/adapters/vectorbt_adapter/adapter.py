@@ -157,6 +157,68 @@ def _net_pnl_per_unit(
     return gross - entry_fee - exit_fee
 
 
+def _synthesized_reentries(
+    *,
+    exits: tuple[Any, ...],
+    data: MarketData,
+    exec_signals: Signals,
+    side: int,
+    start_bar: int,
+    end_bar: int,
+    aux_data: Mapping[str, Any] | None,
+    allow_short: bool,
+    timing: ExecutionTiming,
+    slip: float,
+    vbt_entries: set[tuple[int, int]],
+) -> list[tuple[int, float, int | None, float | None, str | None, int]]:
+    """Same-side legs the reference engines open on entries vectorbt swallowed.
+
+    vectorbt's native stops exclude the entry bar, so under ``next_open`` a leg the core
+    stops/takes-profit on its own entry bar (``start_bar``) stays *open* in vectorbt until
+    its own later native exit (or the window's last bar, ``end_bar``). While vectorbt was
+    still long it ignored every same-side entry signal; the reference engines — already flat
+    at ``start_bar`` — would have taken them. This walks the exec-signal stream in
+    ``(start_bar, end_bar]`` and, for each genuinely-swallowed entry (no native vectorbt
+    record at that ``(bar, side)``), resolves its own exit with
+    :func:`resolve_synthesized_exit`, chaining forward from that exit so consecutive
+    re-entries in the swallowed span are all recovered.
+
+    Returns ``(entry_bar, slipped_entry_price, exit_bar, raw_exit_price, reason, reopen)``
+    per leg; an exit of ``None`` means the leg is still held at the end of the run. ``reopen``
+    is non-zero only if the leg closes on an opposite-side flip, in which case chaining stops
+    (the flip itself is a reversal the fold synthesizes separately).
+    """
+    n = data.n_bars
+    entry_sig = exec_signals.long_entry if side == 1 else exec_signals.short_entry
+    legs: list[tuple[int, float, int | None, float | None, str | None, int]] = []
+    bar = start_bar + 1
+    while bar <= end_bar and bar < n:
+        if not bool(entry_sig[bar]) or (bar, side) in vbt_entries:
+            bar += 1
+            continue
+        entry_price = float(slipped_price(float(data.open[bar]), side, slip))
+        resolved = resolve_synthesized_exit(
+            exits,
+            data,
+            exec_signals,
+            side=side,
+            entry_price=entry_price,
+            entry_bar=bar,
+            aux_data=aux_data,
+            allow_short=allow_short,
+            timing=timing,
+        )
+        if resolved is None:
+            legs.append((bar, entry_price, None, None, None, 0))
+            break
+        exit_bar, exit_raw, reason, reopen = resolved
+        legs.append((bar, entry_price, exit_bar, float(exit_raw), reason, reopen))
+        if reopen != 0:
+            break
+        bar = exit_bar + 1
+    return legs
+
+
 def _build_size_series(
     records: pd.DataFrame,
     data: MarketData,
@@ -220,6 +282,8 @@ def _build_size_series(
     for _, trade in records.iterrows():
         entry_bar = bar_index(ts, pd.Timestamp(trade["Entry Timestamp"]))
         exit_bar = bar_index(ts, pd.Timestamp(trade["Exit Timestamp"]))
+        # vectorbt's own (entry-bar-excluding) exit; the core may re-time the leg earlier.
+        native_exit_bar = exit_bar
         direction = str(trade["Direction"])
         side = 1 if direction == "Long" else -1
         raw_entry = float(trade["Avg Entry Price"])
@@ -360,6 +424,60 @@ def _build_size_series(
                     )
                     running += synth_pnl * synth_qty
                 synthesized[(exit_bar, reopen)] = synth_qty
+        # Under next_open the core can close a leg on its own entry bar while vectorbt's
+        # entry-bar-excluding stops stayed long to ``native_exit_bar``. Same-side entries
+        # vectorbt then swallowed are taken by the reference engines; size each here and
+        # carry its realised PnL so every later entry is sized off the same balance.
+        if (
+            execution_timing == "next_open"
+            and signals is not None
+            and core_exit is not None
+            and reopen == 0
+            and 0 <= exit_bar < native_exit_bar
+        ):
+            for (
+                re_entry,
+                re_entry_price,
+                re_exit_bar,
+                re_raw_exit,
+                _re_reason,
+                _re_reopen,
+            ) in _synthesized_reentries(
+                exits=exits,
+                data=data,
+                exec_signals=signals,
+                side=side,
+                start_bar=exit_bar,
+                end_bar=native_exit_bar,
+                aux_data=aux_data,
+                allow_short=allow_short,
+                timing=execution_timing,
+                slip=slip,
+                vbt_entries=vbt_entries,
+            ):
+                re_vol = (
+                    float(vol_arr[re_entry])
+                    if vol_arr is not None and 0 <= re_entry < n
+                    else None
+                )
+                re_qty = _target_quantity(
+                    sizing, re_entry_price, running, re_vol, cost_model, vbt_inst, leverage
+                )
+                if re_qty <= 0.0:
+                    continue
+                re_raw_entry = float(data.open[re_entry])
+                re_outlay = re_qty * re_raw_entry
+                if cost_model is not None:
+                    re_outlay += float(
+                        fill_cost(cost_model, notional=re_qty * re_raw_entry)
+                    )
+                max_need = max(max_need, re_outlay - (running - starting_balance))
+                if re_exit_bar is not None and re_raw_exit is not None:
+                    re_pnl = _net_pnl_per_unit(
+                        side, re_raw_entry, re_raw_exit, cost_model, multiplier
+                    )
+                    running += re_pnl * re_qty
+                synthesized[(re_entry, side)] = re_qty
     # A faithful engine needs at least this much cash so no approved size is clipped.
     # Keep the legacy capacity floor so a run with no (or tiny) trades still funds the
     # nominal first entry identically.
@@ -902,6 +1020,8 @@ class VectorbtAdapter(EngineAdapter):
             exit_dt = pd.Timestamp(trade["Exit Timestamp"])
             entry_bar = bar_index(bar_ts, entry_dt)
             exit_bar = bar_index(bar_ts, exit_dt)
+            # vectorbt's own (entry-bar-excluding) exit; the core may re-time the leg earlier.
+            native_exit_bar = exit_bar
             raw_entry = float(trade["Avg Entry Price"])
             raw_exit = float(trade["Avg Exit Price"])
             size = abs(float(trade["Size"]))
@@ -1136,6 +1256,81 @@ class VectorbtAdapter(EngineAdapter):
                         )
                         guard_bar = (
                             s_bar if (s_reopen == 0 and s_reason != "signal") else None
+                        )
+
+            # Under next_open the core can close this leg on its own entry bar while
+            # vectorbt's entry-bar-excluding stops stayed long to ``native_exit_bar``.
+            # Same-side entries vectorbt swallowed there are taken by the reference engines;
+            # emit each (sized by ``_build_size_series``), chaining to its own exit.
+            if (
+                execution_timing == "next_open"
+                and core_exit is not None
+                and reopen == 0
+                and 0 <= exit_bar < native_exit_bar
+            ):
+                for (
+                    re_entry,
+                    re_entry_price,
+                    re_exit_bar,
+                    re_raw_exit,
+                    re_reason,
+                    re_reopen,
+                ) in _synthesized_reentries(
+                    exits=exits,
+                    data=data,
+                    exec_signals=exec_signals,
+                    side=side,
+                    start_bar=exit_bar,
+                    end_bar=native_exit_bar,
+                    aux_data=aux_data,
+                    allow_short=allow_short,
+                    timing=execution_timing,
+                    slip=slip,
+                    vbt_entries=vbt_entries,
+                ):
+                    re_size = float(synth_qty.get((re_entry, side), 0.0))
+                    if re_size <= 0.0:
+                        continue
+                    re_decision_bar = decision_index(re_entry, execution_timing)
+                    re_eval_action = "long_entry" if side > 0 else "short_entry"
+                    re_eval_ts = (
+                        int(bar_ts[re_decision_bar])
+                        if re_decision_bar is not None
+                        else None
+                    )
+                    if re_exit_bar is None or re_raw_exit is None or re_reason is None:
+                        emit_leg(
+                            side=side,
+                            entry_bar=re_entry,
+                            entry_price=re_entry_price,
+                            size=re_size,
+                            exit_bar=None,
+                            exit_price=None,
+                            exit_reason=None,
+                            is_open=True,
+                            eval_action=re_eval_action,
+                            eval_ts=re_eval_ts,
+                            exit_signal_ts=None,
+                        )
+                        guard_bar = None
+                    else:
+                        emit_leg(
+                            side=side,
+                            entry_bar=re_entry,
+                            entry_price=re_entry_price,
+                            size=re_size,
+                            exit_bar=re_exit_bar,
+                            exit_price=float(slipped_price(re_raw_exit, -side, slip)),
+                            exit_reason=re_reason,
+                            is_open=False,
+                            eval_action=re_eval_action,
+                            eval_ts=re_eval_ts,
+                            exit_signal_ts=int(bar_ts[re_exit_bar]),
+                        )
+                        guard_bar = (
+                            re_exit_bar
+                            if (re_reopen == 0 and re_reason != "signal")
+                            else None
                         )
 
             # Arm the re-entry guard only for a real, risk-terminated close that is NOT a

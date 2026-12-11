@@ -48,6 +48,7 @@ ENGINE_TESTS: dict[str, tuple[str, ...]] = {
     "integration/test_two_grid_paper.py": ("vectorbt", "backtrader", "nautilus"),
     "integration/test_ube_calendar.py": ("vectorbt", "backtrader", "nautilus"),
     "integration/test_risk_timing_parity.py": ("vectorbt", "backtrader", "nautilus"),
+    "integration/test_same_bar_reentry_parity.py": ("vectorbt", "backtrader", "nautilus"),
     "integration/test_sizing_leverage_parity.py": ("vectorbt", "backtrader", "nautilus"),
     "parity/test_vectorbt_parity.py": ("vectorbt",),
     "parity/test_backtrader_parity.py": ("backtrader",),

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "unified-backtesting-engine"
-version = "0.7.8"
+version = "0.7.9"
 description = "One contract, one ledger, every engine: a unified interface and canonical result across VectorBT, Backtrader, and NautilusTrader."
 readme = "README.md"
 requires-python = ">=3.11"

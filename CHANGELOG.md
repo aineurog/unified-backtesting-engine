@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.9] - 2026-12-08
+
+### Fixed
+
+- `vectorbt` (backtest and paper): a same-side re-entry is no longer dropped when the
+  previous position was stopped or taken profit on its **own entry bar** under
+  `next_open`. vectorbt's native stops ignore the entry bar, so it stayed "long" (and
+  swallowed the next same-side signal) while the core — which checks the entry bar —
+  had already closed the leg; the adapter now synthesises those swallowed entries
+  (chaining each leg's own exit and feeding its realised PnL into running-equity
+  sizing), so the round trips match `backtrader`/`nautilus`.
+
 ## [0.7.8] - 2026-12-08
 
 ### Fixed
