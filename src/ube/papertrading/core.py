@@ -43,6 +43,7 @@ from ube.core.errors import (
     DuplicateBarError,
     EngineError,
     InvalidSignalError,
+    StateCorruptionError,
 )
 from ube.core.execution_grid import build_execution_plan
 from ube.core.fx import (
@@ -530,6 +531,51 @@ def _open_position_from_ledger(
     )
 
 
+def _validate_position_changes(
+    new_events: list[LedgerEvent],
+    instrument_id: str,
+    prior_position: float,
+) -> None:
+    """Reject a backend event batch whose ``position_after`` contradicts the fills.
+
+    Folds the instrument's new fills chronologically and checks each timestamp's
+    terminal ``position_change`` against the running fill position (scale-relative
+    tolerance, matching :func:`_flat_tol`). A mismatch means the ledger would carry two
+    contradictory position sources — the derived marks follow ``position_change`` while
+    the open-position fold follows fills — which is how a phantom re-entry strands a
+    carried position. Raise loudly instead of persisting an inconsistent ledger.
+    """
+    fill_delta: dict[int, float] = {}
+    terminal_pc: dict[int, float] = {}
+    scale = abs(float(prior_position))
+    for event in new_events:
+        if event.instrument_id != instrument_id:
+            continue
+        if event.event_type is EventType.FILL:
+            if event.side is None or event.quantity is None or event.price is None:
+                continue
+            qty = float(event.quantity)
+            scale = max(scale, abs(qty))
+            ts = int(event.timestamp)
+            fill_delta[ts] = fill_delta.get(ts, 0.0) + float(event.side) * qty
+        elif event.event_type is EventType.POSITION_CHANGE:
+            if event.position_after is None:
+                continue
+            terminal_pc[int(event.timestamp)] = float(event.position_after)
+    running = float(prior_position)
+    for ts in sorted(set(fill_delta) | set(terminal_pc)):
+        running += fill_delta.get(ts, 0.0)
+        declared = terminal_pc.get(ts)
+        if declared is None:
+            continue
+        if abs(declared - running) > _flat_tol(declared, running, scale):
+            raise StateCorruptionError(
+                f"paper ledger inconsistent at ts={ts}: position_change declares "
+                f"position_after={declared:.12g} but the fill fold implies "
+                f"{running:.12g} for {instrument_id!r}; refusing to persist it"
+            )
+
+
 # ---------------------------------------------------------------------------
 # Front-end.
 # ---------------------------------------------------------------------------
@@ -896,6 +942,12 @@ def step(
     except Exception as exc:  # noqa: BLE001 — wrap engine failure as §15 EngineError
         raise EngineError(f"paper engine {config.engine!r} failed: {exc}") from exc
 
+    prior_position = (
+        0.0
+        if state.open_position is None
+        else float(state.open_position.side) * float(state.open_position.quantity)
+    )
+    _validate_position_changes(new_events, state.instrument_id, prior_position)
     for event in new_events:
         state.ledger.append(event)
     if new_events or is_window_call:

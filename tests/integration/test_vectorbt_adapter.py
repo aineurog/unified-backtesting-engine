@@ -1691,3 +1691,134 @@ def test_vectorbt_next_close_flip_stays_conservative():
     assert result.trades[0].exit_reason == "stop_loss"
     assert float(result.trades[0].exit_price) == pytest.approx(98.0, abs=0.5)
     assert [e.side for e in _fills(result)] == [1, -1]
+
+
+# ---------------------------------------------------------------------------
+# Native stop anchor under next_open (§4.2/§8).
+#
+# vectorbt anchors its stop on the entry bar's close by default, but under next_open the
+# fill happens at the bar open. When the entry bar closes away from the fill, a
+# close-anchored stop sits closer than the core's fill-anchored level and fires a bar
+# early (or never touches the core level). The engine must anchor on the fill price.
+# ---------------------------------------------------------------------------
+
+_ANCHOR_ROWS = [
+    (100.0, 100.5, 99.5, 100.0),
+    (100.0, 102.5, 99.8, 102.0),  # next_open entry fills at 100, close prints 102
+    (102.0, 102.0, 99.5, 101.0),  # close-anchored stop 99.96 fires; fill-anchored 98.0 not touched
+    (101.0, 101.0, 97.5, 99.0),   # fill-anchored stop 98.0 triggers
+]
+
+
+def test_build_portfolio_anchors_native_stop_on_the_execution_fill_price():
+    md = _reversal_md(_ANCHOR_ROWS)
+    signals = Signals(
+        long_entry=np.array([False, True, False, False]),
+        long_exit=np.zeros(4, dtype=bool),
+        short_entry=np.zeros(4, dtype=bool),
+        short_exit=np.zeros(4, dtype=bool),
+    )
+    inp = to_vbt_inputs(md, signals)
+    pf = build_portfolio(
+        inp,
+        init_cash=100_000.0,
+        fees=0.0,
+        sl_stop=0.02,
+        tp_stop=None,
+        sl_trail=None,
+        size=1.0,
+        price=inp.open,
+    )
+    record = pf.trades.records_readable.iloc[0]
+    assert pd.Timestamp(record["Entry Timestamp"]) == md.timestamps[1]
+    assert float(record["Avg Entry Price"]) == pytest.approx(100.0)
+    # Bar 3, not bar 2: the 2% stop is measured from the 100 fill, not the 102 close.
+    assert pd.Timestamp(record["Exit Timestamp"]) == md.timestamps[3]
+    assert float(record["Avg Exit Price"]) == pytest.approx(98.0)
+
+
+def test_vectorbt_next_open_stop_anchors_on_the_entry_fill_not_the_entry_close():
+    md = _reversal_md(_ANCHOR_ROWS)
+    signals = Signals(
+        long_entry=np.array([True, False, False, False]),
+        long_exit=np.zeros(4, dtype=bool),
+        short_entry=np.zeros(4, dtype=bool),
+        short_exit=np.zeros(4, dtype=bool),
+    )
+    result = VectorbtAdapter().run(
+        md,
+        signals,
+        BacktestConfig(
+            instrument=PRESETS["crypto_perp"].instrument,
+            risk=RiskConfig(exit=(StopLoss(percent=0.02),)),
+            engine_overrides={"starting_balance": 100000.0},
+            execution_timing="next_open",
+        ),
+    )
+    fills = _fills(result)
+    assert [(e.side, e.exit_reason) for e in fills] == [(1, None), (-1, "stop_loss")]
+    stamps = md.timestamps.as_unit("ns").asi8
+    assert [int(e.timestamp) for e in fills] == [int(stamps[1]), int(stamps[3])]
+    assert fills[0].price == pytest.approx(100.0)
+    assert fills[1].price == pytest.approx(98.0)
+
+
+# ---------------------------------------------------------------------------
+# Shared hold-state resolver (§4.6/§4.7).
+# ---------------------------------------------------------------------------
+
+
+def test_vectorbt_restored_open_blocks_phantom_reentry_while_core_holds():
+    """When the core never fires, a later native re-entry is phantom and must be dropped.
+
+    The early vbt stop closes bar 1; ATR stays wide (core level 94), so the leg is
+    restored as held through the window end. vectorbt (flat after its stop) opens a fresh
+    long on the bar-2 signal with its own native stop; the held state must reject it.
+    """
+    n = 6
+    atr = np.array([1.0, 3.0, 3.0, 3.0, 3.0, 3.0])
+    low = np.array([99.0, 97.0, 103.0, 103.0, 103.0, 103.0])
+    md, aux = _widening_atr_bars(atr, low)
+    long_entry = np.zeros(n, dtype=bool)
+    long_entry[0] = True
+    long_entry[2] = True
+    signals = Signals(
+        long_entry=long_entry,
+        long_exit=np.zeros(n, dtype=bool),
+        short_entry=np.zeros(n, dtype=bool),
+        short_exit=np.zeros(n, dtype=bool),
+    )
+    result = VectorbtAdapter().run(
+        md,
+        signals,
+        BacktestConfig(
+            instrument=PRESETS["crypto_perp"].instrument,
+            risk=RiskConfig(exit=(ATRStop(atr="atr_1h", mult=2.0),)),
+            engine_overrides={"starting_balance": 100000.0},
+            execution_timing="same_close",
+        ),
+        aux_data=aux,
+    )
+    fills = _fills(result)
+    assert [(e.side, e.exit_reason) for e in fills] == [(1, None)]
+    stamps = md.timestamps.as_unit("ns").asi8
+    assert [int(e.timestamp) for e in fills] == [int(stamps[0])]
+    pcs = [float(e.position_after) for e in _ledger_events(result, EventType.POSITION_CHANGE)]
+    assert pcs == pytest.approx([float(fills[0].quantity)])
+
+
+def test_vectorbt_same_bar_reentry_after_a_risk_exit_is_dropped():
+    """A new entry on the same bar as a risk exit belongs to the next executable bar.
+
+    The core ATR stop fires on bar 4; a long_entry on that same bar (same_close timing)
+    would fill while the reference engines have just been stopped out on that bar. The
+    hold state rejects same-bar entries after a risk exit, while the next bar's entry is
+    still kept (covered by the reentry test above).
+    """
+    result, md = _early_stop_then_reentry(second_entry_bar=4)
+    stamps = md.timestamps.as_unit("ns").asi8
+    fills = _fills(result)
+    assert [(e.side, e.exit_reason) for e in fills] == [(1, None), (-1, "atr_stop")]
+    assert [int(e.timestamp) for e in fills] == [int(stamps[0]), int(stamps[4])]
+    pcs = [float(e.position_after) for e in _ledger_events(result, EventType.POSITION_CHANGE)]
+    assert pcs == pytest.approx([float(fills[0].quantity), 0.0])

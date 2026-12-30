@@ -20,8 +20,10 @@ __all__ = ["build_portfolio", "vbt"]
 # does not hard-fail when the package is absent; callers validate ``vbt is not None`` first.
 try:  # pragma: no cover - exercised only when vectorbt is installed
     import vectorbt as vbt
+    from vectorbt.portfolio.enums import StopEntryPrice as _StopEntryPrice
 except ImportError:  # pragma: no cover
     vbt = None  # type: ignore[assignment]
+    _StopEntryPrice = None  # type: ignore[assignment]
 
 
 def build_portfolio(
@@ -80,6 +82,7 @@ def build_portfolio(
             low=signals.low,
             size=size,
             size_type="amount",
+            stop_entry_price=_StopEntryPrice.FillPrice,
             freq=signals.freq,
         )
     except Exception as exc:  # noqa: BLE001 - wrap whatever vectorbt raised

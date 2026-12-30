@@ -22,8 +22,8 @@ backtrader and nautilus fill at. The *reason* is classified against the same cor
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from dataclasses import replace
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import numpy as np
@@ -219,6 +219,394 @@ def _synthesized_reentries(
     return legs
 
 
+@dataclass(frozen=True)
+class _ResolvedLeg:
+    """One canonical leg after vectorbt records are reconciled with the core rule."""
+
+    kind: str
+    side: int
+    entry_bar: int
+    raw_entry: float
+    entry_price: float
+    exit_bar: int | None
+    raw_exit: float | None
+    exit_price: float | None
+    exit_reason: str | None
+    is_open: bool
+    reopen: int
+    native_exit_bar: int | None
+    core_exit: bool
+    record_size: float = 0.0
+
+
+@dataclass(frozen=True)
+class _HoldState:
+    """The reference engine's holding state after the last emitted leg.
+
+    The guard is structural rather than keyed on the exit *reason*: a leg that is still
+    held through the window end blocks every later vectorbt record (vectorbt flattened it
+    early and may reopen a phantom leg); a closed leg blocks entries inside its hold span
+    and allows only the matching flip side on the close bar.
+    """
+
+    open_position: bool = False
+    exit_bar: int | None = None
+    reopen: int = 0
+    signal_exit: bool = False
+
+    def allows(self, entry_bar: int, side: int) -> bool:
+        if self.open_position:
+            return False
+        if self.exit_bar is None:
+            return True
+        if entry_bar < self.exit_bar:
+            return False
+        if entry_bar > self.exit_bar:
+            return True
+        if self.reopen != 0:
+            return side == self.reopen
+        return self.signal_exit
+
+    @classmethod
+    def after(cls, leg: _ResolvedLeg) -> _HoldState:
+        if leg.is_open or leg.exit_bar is None:
+            return cls(open_position=True)
+        return cls(
+            exit_bar=leg.exit_bar,
+            reopen=leg.reopen,
+            signal_exit=leg.exit_reason == "signal",
+        )
+
+
+def _resolve_native_leg(
+    *,
+    side: int,
+    entry_bar: int,
+    native_exit_bar: int,
+    raw_entry: float,
+    raw_exit: float,
+    open_record: bool,
+    record_size: float,
+    exits: tuple[Any, ...],
+    data: MarketData,
+    exec_signals: Signals | None,
+    execution_timing: ExecutionTiming,
+    aux_data: Mapping[str, Any] | None,
+    allow_short: bool,
+    slip: float,
+) -> _ResolvedLeg:
+    """Reconcile one vectorbt trade record with the core risk/signal rule."""
+    entry_price = float(slipped_price(raw_entry, side, slip))
+    is_open = open_record
+    exit_bar = native_exit_bar
+    exit_reason: str | None = None
+    resolved_raw_exit = float(raw_exit)
+    core_exit = core_stop_override(
+        exits,
+        data,
+        side=side,
+        entry_price=entry_price,
+        entry_bar=entry_bar,
+        exit_bar=native_exit_bar,
+        aux_data=aux_data,
+        timing=execution_timing,
+    )
+    if core_exit is not None:
+        exit_bar, resolved_raw_exit, exit_reason = core_exit
+        is_open = False
+    elif not is_open and exec_signals is not None:
+        exit_reason = classify_exit_reason(
+            exits,
+            data,
+            side,
+            entry_price,
+            entry_bar,
+            exit_bar,
+            aux_data,
+            exec_signals,
+            timing=execution_timing,
+        )
+        if exit_reason == "end_of_run":
+            late_exit = core_stop_exit_window(
+                exits,
+                data,
+                side=side,
+                entry_price=entry_price,
+                entry_bar=entry_bar,
+                exit_bar=exit_bar,
+                aux_data=aux_data,
+                signals=exec_signals,
+                timing=execution_timing,
+            )
+            if late_exit is not None:
+                exit_bar, resolved_raw_exit, exit_reason = late_exit
+            else:
+                is_open = True
+                exit_reason = None
+    elif not is_open:
+        exit_reason = "end_of_run"
+
+    reopen = 0
+    if (
+        not is_open
+        and exec_signals is not None
+        and execution_timing == "next_open"
+        and 0 <= exit_bar < data.n_bars
+    ):
+        noclose = resolve_next_open_close(
+            exits,
+            data,
+            exec_signals,
+            side=side,
+            entry_price=entry_price,
+            entry_bar=entry_bar,
+            bar=exit_bar,
+            aux_data=aux_data,
+            allow_short=allow_short,
+        )
+        if noclose is not None:
+            exit_reason, close_price, reopen = noclose
+            resolved_raw_exit = float(close_price)
+
+    if is_open:
+        return _ResolvedLeg(
+            kind="native",
+            side=side,
+            entry_bar=entry_bar,
+            raw_entry=float(raw_entry),
+            entry_price=entry_price,
+            exit_bar=None,
+            raw_exit=None,
+            exit_price=None,
+            exit_reason=None,
+            is_open=True,
+            reopen=0,
+            native_exit_bar=native_exit_bar,
+            core_exit=core_exit is not None,
+            record_size=record_size,
+        )
+    return _ResolvedLeg(
+        kind="native",
+        side=side,
+        entry_bar=entry_bar,
+        raw_entry=float(raw_entry),
+        entry_price=entry_price,
+        exit_bar=exit_bar,
+        raw_exit=resolved_raw_exit,
+        exit_price=float(slipped_price(resolved_raw_exit, -side, slip)),
+        exit_reason=exit_reason,
+        is_open=False,
+        reopen=reopen,
+        native_exit_bar=native_exit_bar,
+        core_exit=core_exit is not None,
+        record_size=record_size,
+    )
+
+
+def _resolve_reversal_leg(
+    parent: _ResolvedLeg,
+    *,
+    exits: tuple[Any, ...],
+    data: MarketData,
+    exec_signals: Signals,
+    execution_timing: ExecutionTiming,
+    aux_data: Mapping[str, Any] | None,
+    allow_short: bool,
+    slip: float,
+) -> _ResolvedLeg:
+    """Resolve the opposite-side leg vectorbt dropped at ``parent.exit_bar``."""
+    assert parent.exit_bar is not None
+    bar = int(parent.exit_bar)
+    side = int(parent.reopen)
+    raw_entry = float(data.open[bar])
+    entry_price = float(slipped_price(raw_entry, side, slip))
+    synth_exit = resolve_synthesized_exit(
+        exits,
+        data,
+        exec_signals,
+        side=side,
+        entry_price=entry_price,
+        entry_bar=bar,
+        aux_data=aux_data,
+        allow_short=allow_short,
+        timing=execution_timing,
+    )
+    if synth_exit is None:
+        return _ResolvedLeg(
+            kind="reversal",
+            side=side,
+            entry_bar=bar,
+            raw_entry=raw_entry,
+            entry_price=entry_price,
+            exit_bar=None,
+            raw_exit=None,
+            exit_price=None,
+            exit_reason=None,
+            is_open=True,
+            reopen=0,
+            native_exit_bar=None,
+            core_exit=False,
+        )
+    s_bar, s_raw_exit, s_reason, s_reopen = synth_exit
+    return _ResolvedLeg(
+        kind="reversal",
+        side=side,
+        entry_bar=bar,
+        raw_entry=raw_entry,
+        entry_price=entry_price,
+        exit_bar=s_bar,
+        raw_exit=float(s_raw_exit),
+        exit_price=float(slipped_price(s_raw_exit, -side, slip)),
+        exit_reason=s_reason,
+        is_open=False,
+        reopen=s_reopen,
+        native_exit_bar=None,
+        core_exit=False,
+    )
+
+
+def _iter_resolved_legs(
+    records: pd.DataFrame,
+    data: MarketData,
+    exec_signals: Signals | None,
+    *,
+    exits: tuple[Any, ...],
+    aux_data: Mapping[str, Any] | None,
+    allow_short: bool,
+    execution_timing: ExecutionTiming,
+    slip: float,
+) -> Iterator[_ResolvedLeg]:
+    """Yield every canonical leg (native + synthesized) in one resolver pass.
+
+    Shared by ``_build_size_series`` and ``_fold`` so the sizing equity path and the
+    emitted ledger cannot drift. Phantom vectorbt records are filtered by the explicit
+    :class:`_HoldState` rather than a reason-specific guard, which also covers a leg the
+    fold restored as held and a native close re-timed onto a ``"signal"`` exit.
+    """
+    ts = bar_timestamps_ns(data)
+    vbt_entries: set[tuple[int, int]] = set()
+    for _, trade in records.iterrows():
+        vbt_entries.add(
+            (
+                bar_index(ts, pd.Timestamp(trade["Entry Timestamp"])),
+                1 if str(trade["Direction"]) == "Long" else -1,
+            )
+        )
+    state = _HoldState()
+    for _, trade in records.iterrows():
+        entry_bar = bar_index(ts, pd.Timestamp(trade["Entry Timestamp"]))
+        native_exit_bar = bar_index(ts, pd.Timestamp(trade["Exit Timestamp"]))
+        side = 1 if str(trade["Direction"]) == "Long" else -1
+        if not state.allows(entry_bar, side):
+            continue
+        leg = _resolve_native_leg(
+            side=side,
+            entry_bar=entry_bar,
+            native_exit_bar=native_exit_bar,
+            raw_entry=float(trade["Avg Entry Price"]),
+            raw_exit=float(trade["Avg Exit Price"]),
+            open_record=str(trade.get("Status", "")).strip().lower() == "open",
+            record_size=abs(float(trade["Size"])),
+            exits=exits,
+            data=data,
+            exec_signals=exec_signals,
+            execution_timing=execution_timing,
+            aux_data=aux_data,
+            allow_short=allow_short,
+            slip=slip,
+        )
+        yield leg
+        state = _HoldState.after(leg)
+
+        if (
+            leg.reopen != 0
+            and not leg.is_open
+            and leg.exit_bar is not None
+            and (leg.exit_bar, leg.reopen) not in vbt_entries
+            and exec_signals is not None
+        ):
+            rleg = _resolve_reversal_leg(
+                leg,
+                exits=exits,
+                data=data,
+                exec_signals=exec_signals,
+                execution_timing=execution_timing,
+                aux_data=aux_data,
+                allow_short=allow_short,
+                slip=slip,
+            )
+            yield rleg
+            state = _HoldState.after(rleg)
+
+        if (
+            execution_timing == "next_open"
+            and exec_signals is not None
+            and leg.core_exit
+            and not leg.is_open
+            and leg.reopen == 0
+            and leg.exit_bar is not None
+            and leg.native_exit_bar is not None
+            and 0 <= leg.exit_bar < leg.native_exit_bar
+        ):
+            for (
+                re_entry,
+                re_entry_price,
+                re_exit_bar,
+                re_raw_exit,
+                re_reason,
+                re_reopen,
+            ) in _synthesized_reentries(
+                exits=exits,
+                data=data,
+                exec_signals=exec_signals,
+                side=side,
+                start_bar=leg.exit_bar,
+                end_bar=leg.native_exit_bar,
+                aux_data=aux_data,
+                allow_short=allow_short,
+                timing=execution_timing,
+                slip=slip,
+                vbt_entries=vbt_entries,
+            ):
+                raw_re_entry = float(data.open[re_entry])
+                if re_exit_bar is None or re_raw_exit is None or re_reason is None:
+                    re_leg = _ResolvedLeg(
+                        kind="reentry",
+                        side=side,
+                        entry_bar=re_entry,
+                        raw_entry=raw_re_entry,
+                        entry_price=float(re_entry_price),
+                        exit_bar=None,
+                        raw_exit=None,
+                        exit_price=None,
+                        exit_reason=None,
+                        is_open=True,
+                        reopen=0,
+                        native_exit_bar=None,
+                        core_exit=False,
+                    )
+                else:
+                    re_leg = _ResolvedLeg(
+                        kind="reentry",
+                        side=side,
+                        entry_bar=re_entry,
+                        raw_entry=raw_re_entry,
+                        entry_price=float(re_entry_price),
+                        exit_bar=int(re_exit_bar),
+                        raw_exit=float(re_raw_exit),
+                        exit_price=float(
+                            slipped_price(float(re_raw_exit), -side, slip)
+                        ),
+                        exit_reason=re_reason,
+                        is_open=False,
+                        reopen=int(re_reopen),
+                        native_exit_bar=None,
+                        core_exit=False,
+                    )
+                yield re_leg
+                state = _HoldState.after(re_leg)
+
+
 def _build_size_series(
     records: pd.DataFrame,
     data: MarketData,
@@ -245,7 +633,7 @@ def _build_size_series(
     clip an approved size; the fold still books the *unleveraged* ``starting_balance``, so
     this only affects fill plumbing, never reported equity.
 
-    The per-unit realised PnL and the exit-bar size clear use the same core re-location as the
+    The per-unit realised PnL uses the same core re-location as the
     fold (:func:`core_stop_override`, then the forward :func:`core_stop_exit_window` scan
     over later risk levels and signal exits when ``signals`` is supplied), so the running
     equity that sizes the next entry grows by the fill backtrader/nautilus book — not
@@ -260,7 +648,6 @@ def _build_size_series(
     sizing decision. Such legs are sized here and returned as
     ``{(entry_bar, side): qty}`` so the fold can emit them.
     """
-    ts = bar_timestamps_ns(data)
     n = data.n_bars
     size = np.full(n, np.nan, dtype=np.float64)
     running = float(starting_balance)
@@ -268,92 +655,25 @@ def _build_size_series(
     max_need = 0.0
     multiplier = vbt_inst.contract_multiplier
     slip = float(cost_model.slippage if cost_model is not None else 0.0)
-    # Native vectorbt entries, so a reversal that vectorbt itself opened is never
-    # double-counted by the synthesis below (only a *dropped* reversal needs a leg).
-    vbt_entries: set[tuple[int, int]] = set()
-    for _, trade in records.iterrows():
-        vbt_entries.add(
-            (
-                bar_index(ts, pd.Timestamp(trade["Entry Timestamp"])),
-                1 if str(trade["Direction"]) == "Long" else -1,
-            )
-        )
     synthesized: dict[tuple[int, int], float] = {}
-    for _, trade in records.iterrows():
-        entry_bar = bar_index(ts, pd.Timestamp(trade["Entry Timestamp"]))
-        exit_bar = bar_index(ts, pd.Timestamp(trade["Exit Timestamp"]))
-        # vectorbt's own (entry-bar-excluding) exit; the core may re-time the leg earlier.
-        native_exit_bar = exit_bar
-        direction = str(trade["Direction"])
-        side = 1 if direction == "Long" else -1
-        raw_entry = float(trade["Avg Entry Price"])
-        raw_exit = float(trade["Avg Exit Price"])
-        slipped_entry = float(slipped_price(raw_entry, side, slip))
-        # The fold books the core first-trigger level (bt/nautilus fill) for level-form
-        # exits — mirror that here so the running equity grows by the same realised PnL.
-        core_exit = core_stop_override(
-            exits,
-            data,
-            side=side,
-            entry_price=slipped_entry,
-            entry_bar=entry_bar,
-            exit_bar=exit_bar,
-            aux_data=aux_data,
-            timing=execution_timing,
+    for leg in _iter_resolved_legs(
+        records,
+        data,
+        signals,
+        exits=exits,
+        aux_data=aux_data,
+        allow_short=allow_short,
+        execution_timing=execution_timing,
+        slip=slip,
+    ):
+        entry_bar = leg.entry_bar
+        if not (0 <= entry_bar < n):
+            continue
+        vol = float(vol_arr[entry_bar]) if vol_arr is not None else None
+        qty = _target_quantity(
+            sizing, leg.entry_price, running, vol, cost_model, vbt_inst, leverage
         )
-        if core_exit is not None:
-            exit_bar, raw_exit, _reason = core_exit
-        elif signals is not None and str(trade.get("Status", "")).strip().lower() != "open":
-            # Same forward re-time as the fold: when neither a core risk level nor a
-            # signal fired on vectorbt's own exit bar (the frozen fraction closed early),
-            # book the first later core trigger — risk level or signal/flip close — so the
-            # equity sizing the next entry matches the close the fold actually books.
-            exit_reason = classify_exit_reason(
-                exits, data, side, slipped_entry, entry_bar, exit_bar, aux_data, signals,
-                timing=execution_timing,
-            )
-            if exit_reason == "end_of_run":
-                late_exit = core_stop_exit_window(
-                    exits,
-                    data,
-                    side=side,
-                    entry_price=slipped_entry,
-                    entry_bar=entry_bar,
-                    exit_bar=exit_bar,
-                    aux_data=aux_data,
-                    signals=signals,
-                    timing=execution_timing,
-                )
-                if late_exit is not None:
-                    exit_bar, raw_exit, _reason = late_exit
-        # next_open: a closing/reversal signal fills at the open, so reprice the closing
-        # leg to the reference fill (gapped risk reason at the open) and remember the
-        # reversal side for synthesis below.
-        reopen = 0
-        if (
-            execution_timing == "next_open"
-            and signals is not None
-            and 0 <= exit_bar < n
-        ):
-            noclose = resolve_next_open_close(
-                exits,
-                data,
-                signals,
-                side=side,
-                entry_price=slipped_entry,
-                entry_bar=entry_bar,
-                bar=exit_bar,
-                aux_data=aux_data,
-                allow_short=allow_short,
-            )
-            if noclose is not None:
-                _close_reason, close_price, reopen = noclose
-                raw_exit = close_price
-        vol = float(vol_arr[entry_bar]) if vol_arr is not None and 0 <= entry_bar < n else None
-        qty = _target_quantity(sizing, slipped_entry, running, vol, cost_model, vbt_inst, leverage)
         if qty <= 0.0:
-            if 0 <= exit_bar < n:
-                size[exit_bar] = 0.0
             continue
         # Fund vectorbt just enough that it never clips an approved size. UBE does not
         # read vectorbt's cash (reported equity is folded from fills against the
@@ -370,114 +690,24 @@ def _build_size_series(
         if cost_model is not None:
             entry_outlay += float(fill_cost(cost_model, notional=qty * raw_vbt_entry))
         max_need = max(max_need, entry_outlay - (running - starting_balance))
-        if 0 <= entry_bar < n:
+        if leg.kind == "native":
+            # Size only entry bars: exits close the full position regardless of the size
+            # value, and a re-timed core exit can share a bar with a *dropped* phantom
+            # vectorbt entry. Writing size there would let that phantom order fill in the
+            # second pass (and clip against a ledger that never books it).
             size[entry_bar] = qty
-        if 0 <= exit_bar < n:
-            size[exit_bar] = qty
+        else:
+            # Synthesized legs are not vectorbt records: keep their entry bar out of the
+            # size series so the second pass cannot invent an order the first pass ignored.
+            synthesized[(entry_bar, leg.side)] = qty
         # Realised net PnL per single unit at slipped fill prices (§8), replacing
-        # ``trade["PnL"]`` which is the nominal-price vectorbt figure.
-        pnl = _net_pnl_per_unit(side, raw_entry, raw_exit, cost_model, multiplier)
-        running += pnl * qty
-        # A reversal vectorbt dropped (its own stop closed the leg first) has no record:
-        # size it here and carry its realised PnL into the running equity so every later
-        # entry is sized off the balance the reference engines would hold.
-        if (
-            reopen != 0
-            and 0 <= exit_bar < n
-            and signals is not None
-            and (exit_bar, reopen) not in vbt_entries
-        ):
-            synth_entry = float(slipped_price(raw_exit, reopen, slip))
-            synth_vol = (
-                float(vol_arr[exit_bar]) if vol_arr is not None and 0 <= exit_bar < n else None
+        # ``trade["PnL"]`` which is the nominal-price vectorbt figure. A leg still held
+        # at the window end realizes nothing, so it must not drift the running equity.
+        if not leg.is_open and leg.raw_exit is not None:
+            pnl = _net_pnl_per_unit(
+                leg.side, leg.raw_entry, leg.raw_exit, cost_model, multiplier
             )
-            synth_qty = _target_quantity(
-                sizing, synth_entry, running, synth_vol, cost_model, vbt_inst, leverage
-            )
-            if synth_qty > 0.0:
-                synth_raw = (
-                    float(data.open[exit_bar])
-                    if execution_timing == "next_open"
-                    else float(data.close[exit_bar])
-                )
-                synth_outlay = synth_qty * synth_raw
-                if cost_model is not None:
-                    synth_outlay += float(
-                        fill_cost(cost_model, notional=synth_qty * synth_raw)
-                    )
-                max_need = max(max_need, synth_outlay - (running - starting_balance))
-                synth_exit = resolve_synthesized_exit(
-                    exits,
-                    data,
-                    signals,
-                    side=reopen,
-                    entry_price=synth_entry,
-                    entry_bar=exit_bar,
-                    aux_data=aux_data,
-                    allow_short=allow_short,
-                    timing=execution_timing,
-                )
-                if synth_exit is not None:
-                    _s_bar, s_raw_exit, _s_reason, _s_reopen = synth_exit
-                    synth_pnl = _net_pnl_per_unit(
-                        reopen, raw_exit, s_raw_exit, cost_model, multiplier
-                    )
-                    running += synth_pnl * synth_qty
-                synthesized[(exit_bar, reopen)] = synth_qty
-        # Under next_open the core can close a leg on its own entry bar while vectorbt's
-        # entry-bar-excluding stops stayed long to ``native_exit_bar``. Same-side entries
-        # vectorbt then swallowed are taken by the reference engines; size each here and
-        # carry its realised PnL so every later entry is sized off the same balance.
-        if (
-            execution_timing == "next_open"
-            and signals is not None
-            and core_exit is not None
-            and reopen == 0
-            and 0 <= exit_bar < native_exit_bar
-        ):
-            for (
-                re_entry,
-                re_entry_price,
-                re_exit_bar,
-                re_raw_exit,
-                _re_reason,
-                _re_reopen,
-            ) in _synthesized_reentries(
-                exits=exits,
-                data=data,
-                exec_signals=signals,
-                side=side,
-                start_bar=exit_bar,
-                end_bar=native_exit_bar,
-                aux_data=aux_data,
-                allow_short=allow_short,
-                timing=execution_timing,
-                slip=slip,
-                vbt_entries=vbt_entries,
-            ):
-                re_vol = (
-                    float(vol_arr[re_entry])
-                    if vol_arr is not None and 0 <= re_entry < n
-                    else None
-                )
-                re_qty = _target_quantity(
-                    sizing, re_entry_price, running, re_vol, cost_model, vbt_inst, leverage
-                )
-                if re_qty <= 0.0:
-                    continue
-                re_raw_entry = float(data.open[re_entry])
-                re_outlay = re_qty * re_raw_entry
-                if cost_model is not None:
-                    re_outlay += float(
-                        fill_cost(cost_model, notional=re_qty * re_raw_entry)
-                    )
-                max_need = max(max_need, re_outlay - (running - starting_balance))
-                if re_exit_bar is not None and re_raw_exit is not None:
-                    re_pnl = _net_pnl_per_unit(
-                        side, re_raw_entry, re_raw_exit, cost_model, multiplier
-                    )
-                    running += re_pnl * re_qty
-                synthesized[(re_entry, side)] = re_qty
+            running += pnl * qty
     # A faithful engine needs at least this much cash so no approved size is clipped.
     # Keep the legacy capacity floor so a run with no (or tiny) trades still funds the
     # nominal first entry identically.
@@ -998,345 +1228,94 @@ class VectorbtAdapter(EngineAdapter):
             int(bar_ts[0]),
         )
 
-        # The bar a *risk* stop closed the previous leg on, in the core's timeline. The
-        # reference engines hold that leg until this bar: no entry can take effect before
-        # it (only a same-bar signal exit reverses — §4.6). vectorbt, having flattened early
-        # on its own frozen stop, encodes any later entry as a fresh record; those phantom
-        # legs are dropped below so the ledger stays flat until the next signal, matching
-        # nautilus/backtrader.
-        prev_risk_exit_bar: int | None = None
-        # Native vectorbt entries, so a reversal vectorbt itself opened is never
-        # double-counted by the synthesis below.
-        vbt_entries: set[tuple[int, int]] = set()
-        for _, _t in records.iterrows():
-            vbt_entries.add(
-                (
-                    bar_index(bar_ts, pd.Timestamp(_t["Entry Timestamp"])),
-                    1 if str(_t["Direction"]) == "Long" else -1,
-                )
-            )
-        for _, trade in records.iterrows():
-            entry_dt = pd.Timestamp(trade["Entry Timestamp"])
-            exit_dt = pd.Timestamp(trade["Exit Timestamp"])
-            entry_bar = bar_index(bar_ts, entry_dt)
-            exit_bar = bar_index(bar_ts, exit_dt)
-            # vectorbt's own (entry-bar-excluding) exit; the core may re-time the leg earlier.
-            native_exit_bar = exit_bar
-            raw_entry = float(trade["Avg Entry Price"])
-            raw_exit = float(trade["Avg Exit Price"])
-            size = abs(float(trade["Size"]))
-            direction = str(trade["Direction"])
-            side = 1 if direction == "Long" else -1
-            # Any record whose vectorbt entry falls at or before the previous leg's *core*
-            # exit bar is phantom: the reference engine still held that leg (which is why the
-            # exit was not re-timed to this entry's bar) and would have ignored the entry
-            # signal as "already positioned". vectorbt, having stopped/flattened early,
-            # happily opens a new record — on its native stop bar or any bar after it, up to
-            # the core exit. ``<=`` (not ``==`` on the early native bar) drops all of them.
-            if prev_risk_exit_bar is not None and entry_bar <= prev_risk_exit_bar:
-                continue
-            # An open record carries the last bar as its "exit" in vectorbt; the position
-            # is still held at the end of the run and must stay open in the ledger (the
-            # trade_table renders its mark via the open row) — matching the nautilus fold.
-            is_open = str(trade.get("Status", "")).strip().lower() == "open"
-            # Slipped fill prices (§8): entry fill at ``price * (1 + side*slip)``, exit
-            # fill at ``price * (1 - side*slip)`` — the fill the venue would actually book.
-            entry_price = float(slipped_price(raw_entry, side, slip))
-            # Level-form exits are booked at the core first-trigger bar and level — the
-            # same fill backtrader/nautilus book — not vectorbt's entry-anchored, close-based
-            # native stop. A vectorbt "open" record that the core stop fires on inside the
-            # window (live "stuck" trade) is thereby closed here too.
-            core_exit = core_stop_override(
-                exits,
-                data,
-                side=side,
-                entry_price=entry_price,
-                entry_bar=entry_bar,
-                exit_bar=exit_bar,
-                aux_data=aux_data,
-                timing=execution_timing,
-            )
-            if core_exit is not None:
-                exit_bar, raw_exit, exit_reason = core_exit
-                exit_price = float(slipped_price(raw_exit, -side, slip))
-                is_open = False
+        # Every canonical leg (native records reconciled with the core rule, plus the
+        # reversal / re-entry legs vectorbt swallowed) comes from the same resolver the
+        # sizing pass used, so the emitted ledger cannot drift from the sized equity path.
+        for leg in _iter_resolved_legs(
+            records,
+            data,
+            exec_signals,
+            exits=exits,
+            aux_data=aux_data,
+            allow_short=allow_short,
+            execution_timing=execution_timing,
+            slip=slip,
+        ):
+            if leg.kind == "native":
+                size = leg.record_size
             else:
-                exit_price = float(slipped_price(raw_exit, -side, slip))
-                exit_reason = classify_exit_reason(
-                    exits,
-                    data,
-                    side,
-                    entry_price,
-                    entry_bar,
-                    exit_bar,
-                    aux_data,
-                    exec_signals,
-                    timing=execution_timing,
-                )
-                # An ``end_of_run`` label on a closed record means no core exit and no signal
-                # fired on vectorbt's own exit bar: its frozen entry-anchored fraction stop
-                # closed early, while backtrader/nautilus were still holding. Re-time the
-                # fill to the core rule's real trigger bar further in the window — a risk
-                # level or, with no level, the signal/flip close (carrying the close past
-                # the native stop onto the flip bar keeps the carried leg from netting
-                # against the incoming opposite-side entry and flattening the ledger).
-                if not is_open and exit_reason == "end_of_run":
-                    late_exit = core_stop_exit_window(
-                        exits,
-                        data,
-                        side=side,
-                        entry_price=entry_price,
-                        entry_bar=entry_bar,
-                        exit_bar=exit_bar,
-                        aux_data=aux_data,
-                        signals=exec_signals,
-                        timing=execution_timing,
-                    )
-                    if late_exit is not None:
-                        exit_bar, raw_exit, exit_reason = late_exit
-                        exit_price = float(slipped_price(raw_exit, -side, slip))
-                    else:
-                        # The core rule does not fire anywhere in this window, so
-                        # backtrader/nautilus still hold the position here: vectorbt's frozen
-                        # entry-anchored fraction stop closed a trade the reference engines
-                        # never exited. Restore the held state rather than booking a phantom
-                        # close — an ``end_of_run`` fill would flatten the position, corrupt
-                        # the carried-entry book and diverge the balance. This holds at the
-                        # window's final bar too: the worker polls a growing window, so the
-                        # close belongs to the *next* run's data, not to this one. Leaving the
-                        # leg open lets that run resume the trade instead of re-opening it.
-                        is_open = True
+                size = float(synth_qty.get((leg.entry_bar, leg.side), 0.0))
+                if size <= 0.0:
+                    continue
 
             # Signal evaluation is stamped on the DECISION bar (§6.1), even when the
             # fill landed on the following bar under ``next_*``. Holds are never
             # emitted, and only real entries reach the ledger — matching the Nautilus
-            # fold. A decision with no execution bar cannot produce a trade, so the
-            # entry bar always has a decision bar here.
-            decision_bar = decision_index(entry_bar, execution_timing)
-            eval_action = None
-            if decision_bar is not None:
-                if bool(signals.long_entry[decision_bar]):
-                    eval_action = "long_entry"
-                elif bool(signals.short_entry[decision_bar]):
-                    eval_action = "short_entry"
-            eval_ts = (
-                int(pending_decision["ts"])
-                if (
-                    pending_decision is not None
-                    and pending_execution_bar == entry_bar
-                    and isinstance(pending_decision.get("ts"), int)
-                )
-                else (
-                    int(bar_ts[decision_bar])
-                    if decision_bar is not None
-                    else None
-                )
-            )
-            if eval_action is None and eval_ts is not None and pending_decision is not None:
-                pending_signals = pending_decision.get("signals", {})
-                if isinstance(pending_signals, Mapping):
-                    if bool(pending_signals.get("long_entry", False)):
+            # fold. Synthesized legs carry the side's entry action.
+            decision_bar = decision_index(leg.entry_bar, execution_timing)
+            if leg.kind == "native":
+                eval_action: str | None = None
+                if decision_bar is not None:
+                    if bool(signals.long_entry[decision_bar]):
                         eval_action = "long_entry"
-                    elif bool(pending_signals.get("short_entry", False)):
+                    elif bool(signals.short_entry[decision_bar]):
                         eval_action = "short_entry"
-            # ``next_open``: a closing/reversal signal fills at the bar open and
-            # pre-empts an intra-bar touched stop, so reprice the close to the open
-            # (gapped risk reason at the open, else ``"signal"``) and remember the
-            # reversal side. This is the same shared rule the nautilus actor applies.
-            reopen = 0
-            if (
-                execution_timing == "next_open"
-                and not is_open
-                and 0 <= exit_bar < data.n_bars
-            ):
-                noclose = resolve_next_open_close(
-                    exits,
-                    data,
-                    exec_signals,
-                    side=side,
-                    entry_price=entry_price,
-                    entry_bar=entry_bar,
-                    bar=exit_bar,
-                    aux_data=aux_data,
-                    allow_short=allow_short,
-                )
-                if noclose is not None:
-                    exit_reason, close_price, reopen = noclose
-                    exit_price = float(slipped_price(close_price, -side, slip))
-
-            exit_signal_ts = None
-            if not is_open:
-                exit_signal_ts = (
+                eval_ts: int | None = (
                     int(pending_decision["ts"])
                     if (
                         pending_decision is not None
-                        and pending_execution_bar == exit_bar
-                        and exit_reason == "signal"
+                        and pending_execution_bar == leg.entry_bar
                         and isinstance(pending_decision.get("ts"), int)
                     )
-                    else int(bar_ts[exit_bar])
+                    else (
+                        int(bar_ts[decision_bar])
+                        if decision_bar is not None
+                        else None
+                    )
+                )
+                if (
+                    eval_action is None
+                    and eval_ts is not None
+                    and pending_decision is not None
+                ):
+                    pending_signals = pending_decision.get("signals", {})
+                    if isinstance(pending_signals, Mapping):
+                        if bool(pending_signals.get("long_entry", False)):
+                            eval_action = "long_entry"
+                        elif bool(pending_signals.get("short_entry", False)):
+                            eval_action = "short_entry"
+            else:
+                eval_action = "long_entry" if leg.side > 0 else "short_entry"
+                eval_ts = (
+                    int(bar_ts[decision_bar]) if decision_bar is not None else None
                 )
 
+            exit_signal_ts: int | None = None
+            if not leg.is_open and leg.exit_bar is not None:
+                if (
+                    leg.kind == "native"
+                    and pending_decision is not None
+                    and pending_execution_bar == leg.exit_bar
+                    and leg.exit_reason == "signal"
+                    and isinstance(pending_decision.get("ts"), int)
+                ):
+                    exit_signal_ts = int(pending_decision["ts"])
+                else:
+                    exit_signal_ts = int(bar_ts[leg.exit_bar])
+
             emit_leg(
-                side=side,
-                entry_bar=entry_bar,
-                entry_price=entry_price,
+                side=leg.side,
+                entry_bar=leg.entry_bar,
+                entry_price=leg.entry_price,
                 size=size,
-                exit_bar=exit_bar,
-                exit_price=exit_price,
-                exit_reason=exit_reason,
-                is_open=is_open,
+                exit_bar=leg.exit_bar,
+                exit_price=leg.exit_price,
+                exit_reason=leg.exit_reason,
+                is_open=leg.is_open,
                 eval_action=eval_action,
                 eval_ts=eval_ts,
                 exit_signal_ts=exit_signal_ts,
             )
-
-            # A reversal vectorbt dropped (its own stop closed the leg first, so no
-            # opposite-side record exists) must still be booked: the reference engines
-            # close at the open and open the opposite side there. ``_build_size_series``
-            # already sized it (the running-equity source of truth); emit it here.
-            guard_bar: int | None = (
-                exit_bar
-                if (not is_open and reopen == 0 and exit_reason != "signal")
-                else None
-            )
-            if reopen != 0 and (exit_bar, reopen) not in vbt_entries:
-                synth_size = float(synth_qty.get((exit_bar, reopen), 0.0))
-                if synth_size > 0.0:
-                    synth_entry_price = float(
-                        slipped_price(float(data.open[exit_bar]), reopen, slip)
-                    )
-                    synth_exit = resolve_synthesized_exit(
-                        exits,
-                        data,
-                        exec_signals,
-                        side=reopen,
-                        entry_price=synth_entry_price,
-                        entry_bar=exit_bar,
-                        aux_data=aux_data,
-                        allow_short=allow_short,
-                        timing=execution_timing,
-                    )
-                    synth_decision_bar = decision_index(exit_bar, execution_timing)
-                    synth_eval_action = "long_entry" if reopen > 0 else "short_entry"
-                    synth_eval_ts = (
-                        int(bar_ts[synth_decision_bar])
-                        if synth_decision_bar is not None
-                        else None
-                    )
-                    if synth_exit is None:
-                        emit_leg(
-                            side=reopen,
-                            entry_bar=exit_bar,
-                            entry_price=synth_entry_price,
-                            size=synth_size,
-                            exit_bar=None,
-                            exit_price=None,
-                            exit_reason=None,
-                            is_open=True,
-                            eval_action=synth_eval_action,
-                            eval_ts=synth_eval_ts,
-                            exit_signal_ts=None,
-                        )
-                        guard_bar = None
-                    else:
-                        s_bar, s_raw_exit, s_reason, s_reopen = synth_exit
-                        emit_leg(
-                            side=reopen,
-                            entry_bar=exit_bar,
-                            entry_price=synth_entry_price,
-                            size=synth_size,
-                            exit_bar=s_bar,
-                            exit_price=float(slipped_price(s_raw_exit, -reopen, slip)),
-                            exit_reason=s_reason,
-                            is_open=False,
-                            eval_action=synth_eval_action,
-                            eval_ts=synth_eval_ts,
-                            exit_signal_ts=int(bar_ts[s_bar]),
-                        )
-                        guard_bar = (
-                            s_bar if (s_reopen == 0 and s_reason != "signal") else None
-                        )
-
-            # Under next_open the core can close this leg on its own entry bar while
-            # vectorbt's entry-bar-excluding stops stayed long to ``native_exit_bar``.
-            # Same-side entries vectorbt swallowed there are taken by the reference engines;
-            # emit each (sized by ``_build_size_series``), chaining to its own exit.
-            if (
-                execution_timing == "next_open"
-                and core_exit is not None
-                and reopen == 0
-                and 0 <= exit_bar < native_exit_bar
-            ):
-                for (
-                    re_entry,
-                    re_entry_price,
-                    re_exit_bar,
-                    re_raw_exit,
-                    re_reason,
-                    re_reopen,
-                ) in _synthesized_reentries(
-                    exits=exits,
-                    data=data,
-                    exec_signals=exec_signals,
-                    side=side,
-                    start_bar=exit_bar,
-                    end_bar=native_exit_bar,
-                    aux_data=aux_data,
-                    allow_short=allow_short,
-                    timing=execution_timing,
-                    slip=slip,
-                    vbt_entries=vbt_entries,
-                ):
-                    re_size = float(synth_qty.get((re_entry, side), 0.0))
-                    if re_size <= 0.0:
-                        continue
-                    re_decision_bar = decision_index(re_entry, execution_timing)
-                    re_eval_action = "long_entry" if side > 0 else "short_entry"
-                    re_eval_ts = (
-                        int(bar_ts[re_decision_bar])
-                        if re_decision_bar is not None
-                        else None
-                    )
-                    if re_exit_bar is None or re_raw_exit is None or re_reason is None:
-                        emit_leg(
-                            side=side,
-                            entry_bar=re_entry,
-                            entry_price=re_entry_price,
-                            size=re_size,
-                            exit_bar=None,
-                            exit_price=None,
-                            exit_reason=None,
-                            is_open=True,
-                            eval_action=re_eval_action,
-                            eval_ts=re_eval_ts,
-                            exit_signal_ts=None,
-                        )
-                        guard_bar = None
-                    else:
-                        emit_leg(
-                            side=side,
-                            entry_bar=re_entry,
-                            entry_price=re_entry_price,
-                            size=re_size,
-                            exit_bar=re_exit_bar,
-                            exit_price=float(slipped_price(re_raw_exit, -side, slip)),
-                            exit_reason=re_reason,
-                            is_open=False,
-                            eval_action=re_eval_action,
-                            eval_ts=re_eval_ts,
-                            exit_signal_ts=int(bar_ts[re_exit_bar]),
-                        )
-                        guard_bar = (
-                            re_exit_bar
-                            if (re_reopen == 0 and re_reason != "signal")
-                            else None
-                        )
-
-            # Arm the re-entry guard only for a real, risk-terminated close that is NOT a
-            # reversal: a signal exit or a same-bar reversal leaves the next bar free to
-            # enter (the incoming leg begins on the flip bar), matching the reference.
-            prev_risk_exit_bar = guard_bar
 
         # Re-stamp ``position_after`` on the timeline, not in record order. Core re-timing
         # can move a leg's exit past a *later* record's entry (``core_stop_exit_window``),

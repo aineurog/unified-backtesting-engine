@@ -804,3 +804,134 @@ def test_next_open_reversal_collision_is_idempotent_across_windows() -> None:
         )
     ]
     assert sides == [1, -1]  # long and the reversal both booked
+
+
+def test_window_replay_drops_phantom_reentry_from_an_early_native_stop() -> None:
+    """Growing-window polls must book one core leg despite vectorbt's early native stop.
+
+    Reported BTC-USDT bug: the entry fills at open[1]=100 while the entry bar closes at
+    110, so vectorbt's frozen entry-anchored stop sits near 98 and fires on bar 2 (ATR
+    widens, core level 94, so the core holds). A second long signal fills a fresh vectorbt
+    leg on bar 3 while the core still holds the first; the window replay folded that
+    phantom leg, doubled the position and corrupted the carried paper state. Each poll
+    must book only the core leg and agree with the single full-window run.
+    """
+    rows = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 110.5, 99.5, 110.0),  # entry fill at open=100, close=110
+        (110.0, 110.5, 97.0, 110.0),  # vbt frozen stop fires; core level 94 holds
+        (110.0, 110.5, 103.0, 110.0),  # phantom second entry fills here
+        (110.0, 110.5, 103.0, 110.0),
+        (110.0, 110.5, 97.5, 110.0),  # ATR back to 1.0: core level 98 triggers
+    ]
+    md = MarketData.from_records(
+        [
+            {"open": o, "high": h, "low": lo, "close": c, "volume": 1000.0,
+             "timestamp": f"2024-01-01T{i:02d}:00:00Z"}
+            for i, (o, h, lo, c) in enumerate(rows)
+        ]
+    )
+    # The aux MarketData's true range supplies the shifted ATR series: at the main bars
+    # the aligned ATR is [1.1, 1.1, 3.0, 3.0, 3.0, 1.0], so the entry-bar fraction is
+    # 2*1.1/110 = 0.02 (native stop 98) and the core level moves 97.8 -> 94 -> 98.
+    true_range = [1.1, 3.0, 3.0, 3.0, 1.0, 1.0]
+    aux_md = MarketData.from_records(
+        [
+            {"open": 100.0, "high": 100.0 + tr / 2, "low": 100.0 - tr / 2,
+             "close": 100.0, "volume": 1000.0,
+             "timestamp": f"2024-01-01T{i:02d}:00:00Z"}
+            for i, tr in enumerate(true_range)
+        ]
+    )
+    n = len(rows)
+    long_entry = np.zeros(n, dtype=bool)
+    long_entry[0] = True
+    long_entry[2] = True
+    signals = Signals(
+        long_entry=long_entry,
+        long_exit=np.zeros(n, dtype=bool),
+        short_entry=np.zeros(n, dtype=bool),
+        short_exit=np.zeros(n, dtype=bool),
+    )
+    instr = PRESETS[AC].instrument
+    cfg = PaperConfig(
+        base=BacktestConfig(
+            instrument=instr,
+            execution_timing="next_open",
+            signal=SignalConfig(on_opposite_signal="reverse"),
+            risk=RiskConfig(exit=(ATRStop(atr="atr_1h", mult=2.0, period=1),)),
+            engine_overrides={"starting_balance": 100_000.0},
+        ),
+        engine="vectorbt",
+        starting_balance=100_000.0,
+    )
+    stamps = md.timestamps.as_unit("ns").asi8
+
+    def _fills(state: VbtPaperState) -> list[tuple[int, int, float, float, str | None]]:
+        return [
+            (int(e.timestamp), int(e.side or 0), float(e.quantity or 0.0),
+             float(e.price or 0.0), e.exit_reason)
+            for e in state.ledger.events
+            if e.event_type is EventType.FILL
+        ]
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        db = str(Path(td) / "s.db")
+        init(cfg, run_id="x", db_path=db)
+        state: VbtPaperState | None = None
+        for b in (3, 4, 5, 6):
+            state, _ = run(
+                "x",
+                _slice_md(md, slice(0, b)),
+                _slice_sig(signals, slice(0, b)),
+                cfg,
+                db_path=db,
+                aux_data={"atr_1h": aux_md},
+            )
+            assert state is not None
+            # The derived open position always agrees with the fill stream.
+            assert state.open_position == _open_position_from_ledger(
+                state.ledger, instr.symbol
+            )
+            pcs = [
+                e for e in state.ledger.events
+                if e.event_type is EventType.POSITION_CHANGE
+            ]
+            net_fill = sum(
+                float(e.side) * float(e.quantity)
+                for e in state.ledger.events
+                if e.event_type is EventType.FILL
+            )
+            if pcs:
+                assert float(pcs[-1].position_after) == pytest.approx(net_fill)
+            fills = _fills(state)
+            if b < n:
+                # Still the single carried long: the phantom entry at bar 3 is dropped.
+                assert len(fills) == 1, fills
+                assert state.open_position is not None
+                assert state.open_position.side == 1
+                assert state.open_position.entry_ns == int(stamps[1])
+            else:
+                assert [
+                    (ts, side, reason) for ts, side, _, _, reason in fills
+                ] == [
+                    (int(stamps[1]), 1, None),
+                    (int(stamps[5]), -1, "atr_stop"),
+                ]
+                assert fills[0][3] == pytest.approx(100.0)
+                assert fills[1][3] == pytest.approx(98.0)
+                assert state.open_position is None
+        windowed_fills = _fills(state)
+        windowed_summary = _summary(state, cfg)
+
+    with tempfile.TemporaryDirectory() as td:
+        db = str(Path(td) / "s.db")
+        init(cfg, run_id="x", db_path=db)
+        full_state, _ = run(
+            "x", md, signals, cfg, db_path=db, aux_data={"atr_1h": aux_md}
+        )
+    assert _fills(full_state) == windowed_fills
+    assert _summary(full_state, cfg) == windowed_summary
+    assert full_state.open_position is None

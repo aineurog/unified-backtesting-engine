@@ -5,18 +5,20 @@ Uses the dependency-free ``recording`` backend (plan T2) — no nautilus import.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from ube.core.config import BacktestConfig, SignalConfig
 from ube.core.data import MarketData
-from ube.core.errors import InvalidSignalError
+from ube.core.errors import InvalidSignalError, StateCorruptionError
 from ube.core.instrument import Instrument
-from ube.core.ledger import trades
+from ube.core.ledger import EventType, trades
 from ube.core.signals import from_target
 from ube.papertrading.config import PaperConfig
-from ube.papertrading.core import init, run_auto, step
+from ube.papertrading.core import RecordingBackend, init, run_auto, step
 from ube.papertrading.errors import DuplicateBarError
 from ube.papertrading.state import OpenPosition
 from ube.testing.synthetic import PRESETS, synthetic_bars
@@ -218,3 +220,34 @@ def test_step_auto_anchors_fresh_near_now_live_window() -> None:
         cfg,
     )
     assert hist.open_position is not None, "historical fresh replay keeps the full window"
+
+
+def test_step_refuses_a_position_change_that_contradicts_the_fill_fold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A backend batch whose position_after disagrees with its fills must not persist."""
+
+    class _CorruptPositionChange(RecordingBackend):
+        def execute(self, **kwargs):
+            events = super().execute(**kwargs)
+            return [
+                replace(e, position_after=float(e.position_after) + 1.0)
+                if e.event_type is EventType.POSITION_CHANGE
+                and e.position_after is not None
+                else e
+                for e in events
+            ]
+
+    data = _data(n_bars=12)
+    target = np.array([0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0])
+    cfg = _config()
+    state = init(cfg)
+    monkeypatch.setattr(
+        "ube.papertrading.core.get_paper_engine", lambda name="nautilus": _CorruptPositionChange
+    )
+    with pytest.raises(StateCorruptionError, match="fill fold implies"):
+        step(data, from_target(target), state, cfg)
+    # Nothing from the rejected batch may be committed to the session state.
+    assert not state.ledger.events
+    assert state.last_processed_ns is None
+    assert state.open_position is None

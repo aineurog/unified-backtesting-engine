@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.10] - 2026-12-30
+
+### Fixed
+
+- `vectorbt` (backtest and paper): native stops are anchored on the execution fill
+  price under `next_open` (`stop_entry_price=FillPrice`), not the entry bar's close.
+  A close-anchored stop could fire a bar before the core's fill-anchored level, or
+  miss it entirely.
+- `vectorbt`: sizing and the ledger fold now share one explicit hold-state resolver.
+  Phantom vectorbt re-entries are dropped while the core holds a restored leg or is
+  inside a hold span, a same-bar entry after a risk exit belongs to the next executable
+  bar, and exit bars no longer receive a `size` value that could fill a phantom order.
+  This prevents window-replay paper sessions from folding a doubled position.
+- Paper: `step` validates every backend batch's `POSITION_CHANGE` against the fill
+  fold before persisting it, raising `StateCorruptionError` on a contradiction and
+  leaving the session state untouched.
+
 ## [0.7.9] - 2026-12-08
 
 ### Fixed
